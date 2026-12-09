@@ -563,6 +563,77 @@ describe("lowering, composition, tombstones, and Probe #2 safety invariants", ()
     );
   });
 
+  it("merges same-host inject grants with equivalent method/path sets in different orders into one multi-header transform per match", () => {
+    const tokenGrant = makeGrant({
+      grant_id: "ai-gateway-token",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "maintainer.ai-gateway-token",
+        credentials: [
+          { id: "token", placements: [{ kind: "authorization", scheme: "bearer" }] },
+        ],
+        endpoints: [
+          {
+            host: "ai-gateway.vercel.sh",
+            rules: [
+              {
+                action: "allow",
+                methods: ["POST", "GET"],
+                paths: ["/claude-code/**", "/v1/**"],
+              },
+            ],
+          },
+        ],
+      },
+      bindings: {
+        token: { secret: { kind: "inline", value: "vca_real_oauth_token" } },
+      },
+    });
+    const teamGrant = makeGrant({
+      grant_id: "ai-gateway-team",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "maintainer.ai-gateway-team",
+        credentials: [
+          { id: "team", placements: [{ kind: "header", name: "x-vercel-ai-gateway-team" }] },
+        ],
+        endpoints: [
+          {
+            host: "ai-gateway.vercel.sh",
+            rules: [
+              {
+                action: "allow",
+                methods: ["GET", "POST", "GET"],
+                paths: ["/v1/**", "/claude-code/**"],
+              },
+            ],
+          },
+        ],
+      },
+      bindings: {
+        team: { secret: { kind: "inline", value: "team_abc123" } },
+      },
+    });
+
+    const res = lowerScbGrantsToNetworkPolicy([tokenGrant, teamGrant], { nowMs: NOW_MS });
+    assert.equal(res.ok, true);
+    const rules = res.networkPolicy.allow["ai-gateway.vercel.sh"];
+    assert.equal(rules.length, 2);
+    for (const rule of rules) {
+      assert.deepEqual(rule.match.method, ["GET", "POST"]);
+      assert.deepEqual(rule.transform, [
+        {
+          headers: {
+            Authorization: "Bearer vca_real_oauth_token",
+            "x-vercel-ai-gateway-team": "team_abc123",
+          },
+        },
+      ]);
+    }
+  });
+
   it("fails closed on mixed placeholder + inject on the same host (Maintainer Phase 2) and multi-slot placeholder hosts", () => {
     // Mixed placeholder Bearer + inject team on ai-gateway.vercel.sh
     const tokenGrant = makeGrant({

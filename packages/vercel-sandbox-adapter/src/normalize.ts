@@ -103,10 +103,20 @@ function canonicalAllowRulesKey(allowRules: readonly ScbHttpRule[]): string {
     return "UNGUARDED";
   }
   const normalized = allowRules
-    .map((rule) => ({
-      methods: rule.methods ? [...rule.methods].sort(asciiCompare) : null,
-      paths: rule.paths ? [...rule.paths].sort(asciiCompare) : null,
-    }))
+    .map((rule) => {
+      const methods =
+        rule.methods && rule.methods.length > 0
+          ? [...new Set(rule.methods)].sort(asciiCompare)
+          : null;
+      const rawPaths =
+        rule.paths && rule.paths.length > 0 ? rule.paths : ["/**"];
+      const paths = [
+        ...new Set(rawPaths.map((p) => (p === "/**" ? null : p))),
+      ].sort((a, b) =>
+        a === b ? 0 : a === null ? -1 : b === null ? 1 : asciiCompare(a, b),
+      );
+      return { methods, paths };
+    })
     .sort((a, b) => asciiCompare(JSON.stringify(a), JSON.stringify(b)));
   return JSON.stringify(normalized);
 }

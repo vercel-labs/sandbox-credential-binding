@@ -60,7 +60,7 @@ function buildMatchObject(
     hasField = true;
   }
   if (methods && methods.length > 0) {
-    match.method = [...methods];
+    match.method = [...new Set(methods)].sort(asciiCompare);
     hasField = true;
   }
   if (pathMatcher) {

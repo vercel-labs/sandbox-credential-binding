@@ -173,10 +173,16 @@ export class HostRuleLayers {
       byMatch = new Map<string, MergedInjectBucket>();
       this.mergedInject.set(host, byMatch);
     }
-    const key = match ? JSON.stringify(match) : "__UNGUARDED__";
+    const canonicalMatch =
+      match && match.method && match.method.length > 0
+        ? { ...match, method: [...new Set(match.method)].sort(asciiCompare) }
+        : match;
+    const key = canonicalMatch
+      ? JSON.stringify(canonicalMatch)
+      : "__UNGUARDED__";
     let bucket = byMatch.get(key);
     if (!bucket) {
-      bucket = { match, headers: new Map<string, string>() };
+      bucket = { match: canonicalMatch, headers: new Map<string, string>() };
       byMatch.set(key, bucket);
     }
     bucket.headers.set(wireName, value);

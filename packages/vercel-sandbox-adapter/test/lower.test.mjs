@@ -6,11 +6,13 @@ import {
   hostsOverlap,
   isValidHostPattern,
   lowerScbGrantsToNetworkPolicy,
+  mintScbPlaceholder,
   validateScbGrant,
 } from "../src/index.ts";
 
 const NOW_MS = Date.parse("2026-12-09T00:00:00.000Z");
 const FUTURE_ISO = "2026-12-09T01:00:00.000Z";
+const PAST_ISO = "2026-12-08T23:00:00.000Z";
 
 function makeGrant(overrides = {}) {
   return {
@@ -136,7 +138,7 @@ describe("hostsOverlap and isValidHostPattern", () => {
   });
 });
 
-describe("validateScbGrant", () => {
+describe("validateScbGrant and mintScbPlaceholder", () => {
   it("rejects unknown non-x- keys while allowing x- extension keys", () => {
     const withExt = makeGrant({
       "x-owner": "team-security",
@@ -153,6 +155,53 @@ describe("validateScbGrant", () => {
     assert.equal(res.error, "scb_invalid_grant");
   });
 
+  it("requires explicit placeholders by default per §4.4.2 and enforces default scb_ph_v1_ prefix", () => {
+    const missingPh = makeGrant({
+      bindings: { token: { secret: { kind: "inline", value: "sec-1" } } },
+    });
+    assert.equal(validateScbGrant(missingPh).ok, false);
+    assert.equal(validateScbGrant(missingPh, { requirePlaceholders: false }).ok, true);
+
+    const wrongPrefix = makeGrant({
+      bindings: {
+        token: {
+          placeholder: "custom_prefix_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "sec-1" },
+        },
+      },
+    });
+    assert.equal(validateScbGrant(wrongPrefix).ok, false);
+
+    // Standalone mintScbPlaceholder produces valid 192-bit base64url tokens
+    const minted = mintScbPlaceholder();
+    assert.match(minted, /^scb_ph_v1_[A-Za-z0-9_-]{32}$/);
+    const custom = mintScbPlaceholder("ghp_ph_");
+    assert.match(custom, /^ghp_ph_[A-Za-z0-9_-]{32}$/);
+    assert.throws(() => mintScbPlaceholder("bad prefix!"), RangeError);
+  });
+
+  it("rejects placeholder === secret.value or substring leakage (§3.2.1, §5.1)", () => {
+    const same = makeGrant({
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa" },
+        },
+      },
+    });
+    assert.equal(validateScbGrant(same).ok, false);
+
+    const embedded = makeGrant({
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "prefix-scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa-suffix" },
+        },
+      },
+    });
+    assert.equal(validateScbGrant(embedded).ok, false);
+  });
+
   it("rejects missing expires_at key and enforces allowNonExpiring for null", () => {
     const missing = makeGrant();
     delete missing.expires_at;
@@ -166,8 +215,15 @@ describe("validateScbGrant", () => {
     assert.equal(validateScbGrant(badDate).ok, false);
   });
 
-  it("rejects CR/LF/NUL in header secrets without leaking secret bytes", () => {
-    for (const badSecret of ["top\rsecret", "top\nsecret", "top\0secret"]) {
+  it("rejects control bytes and non-ASCII in header secrets without leaking secret bytes", () => {
+    for (const badSecret of [
+      "top\rsecret",
+      "top\nsecret",
+      "top\0secret",
+      "top\x07secret",
+      "top\x7fsecret",
+      "top\u00e9secret",
+    ]) {
       const grant = makeGrant({
         bindings: {
           token: {
@@ -183,7 +239,7 @@ describe("validateScbGrant", () => {
     }
   });
 
-  it("rejects forbidden framing and hop-by-hop headers (§4.3.3)", () => {
+  it("rejects forbidden framing headers, setuid file modes, and unsafe query param names", () => {
     for (const forbidden of [
       "Host",
       "Content-Length",
@@ -204,6 +260,16 @@ describe("validateScbGrant", () => {
       assert.equal(res.ok, false, `expected forbidden header rejection: ${forbidden}`);
       assert.equal(res.error, "scb_invalid_grant");
     }
+
+    const setuidFile = makeGrant();
+    setuidFile.profile.credentials[0].files = [
+      { path: "/tmp/a", content: "{{placeholder}}", mode: 0o4755 },
+    ];
+    assert.equal(validateScbGrant(setuidFile).ok, false);
+
+    const badQuery = makeGrant();
+    badQuery.profile.credentials[0].placements = [{ kind: "query", param: "k&evil=1" }];
+    assert.equal(validateScbGrant(badQuery).ok, false);
   });
 
   it("rejects mode inject with multiple placements or non-injectable placement kinds", () => {
@@ -234,10 +300,33 @@ describe("validateScbGrant", () => {
     assert.equal(r2.ok, false);
     assert.equal(r2.error, "scb_invalid_grant");
   });
+
+  it("skips unbound optional credentials during intra-grant env collision check", () => {
+    const grant = makeGrant();
+    grant.profile.credentials.push({
+      id: "optional_alt",
+      required: false,
+      env: ["API_TOKEN"],
+      placements: [{ kind: "header", name: "X-Alt-Key" }],
+    });
+    assert.equal(validateScbGrant(grant).ok, true);
+  });
 });
 
-describe("files[] templating, basePolicy composition, ports, and determinism", () => {
-  it("renders files[] with placeholders only and rejects .. traversal and NUL bytes", () => {
+describe("lowering, composition, tombstones, and Probe #2 safety invariants", () => {
+  it("fails closed on invalid runtime placeholderStrategy strings", () => {
+    const grant = makeGrant();
+    for (const bad of ["fail_closed", "ambient", "unknown", ""]) {
+      const res = lowerScbGrantsToNetworkPolicy([grant], {
+        placeholderStrategy: bad,
+        nowMs: NOW_MS,
+      });
+      assert.equal(res.ok, false, `expected rejection for strategy=${bad}`);
+      assert.equal(res.error, "scb_invalid_grant");
+    }
+  });
+
+  it("renders files[] with placeholders only and rejects .., backslashes, and control bytes", () => {
     const grant = makeGrant();
     grant.profile.credentials[0].files = [
       {
@@ -247,7 +336,6 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
     ];
 
     const res = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
       placeholderStrategy: "match-headers",
       nowMs: NOW_MS,
     });
@@ -266,13 +354,12 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
       false,
     );
 
-    for (const badPath of ["/root/../etc/passwd", "../.npmrc", "a\\..\\b", "/root/\0bad"]) {
+    for (const badPath of ["/root/../etc/passwd", "../.npmrc", "a\\b", "/root/\0bad", "/root/\nbad"]) {
       const badGrant = makeGrant();
       badGrant.profile.credentials[0].files = [
         { path: badPath, content: "{{placeholder}}" },
       ];
       const badRes = lowerScbGrantsToNetworkPolicy([badGrant], {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: NOW_MS,
       });
@@ -281,13 +368,9 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
     }
   });
 
-  it("composes basePolicy per SCB §3.1 (allow-all, deny-all refusal unless widenOuterPolicy: true, object allow-lists)", () => {
+  it("composes basePolicy per SCB §3.1 and never overrides outer forwardURL or transform even with widenOuterPolicy: true", () => {
     const grant = makeGrant();
-    const opts = {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      nowMs: NOW_MS,
-    };
+    const opts = { placeholderStrategy: "match-headers", nowMs: NOW_MS };
 
     // allow-all preserves catch-all "*" alongside per-host rules
     const allowAll = lowerScbGrantsToNetworkPolicy([grant], {
@@ -301,15 +384,11 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
     ]);
     assert.deepEqual(allowAll.networkPolicy.allow["*"], []);
 
-    // deny-all fails closed by default
-    const denyAllRefused = lowerScbGrantsToNetworkPolicy([grant], {
-      ...opts,
-      basePolicy: "deny-all",
-    });
-    assert.equal(denyAllRefused.ok, false);
-    assert.equal(denyAllRefused.error, "scb_grant_conflict");
-
-    // deny-all succeeds when widenOuterPolicy: true
+    // deny-all fails closed by default; succeeds when widenOuterPolicy: true
+    assert.equal(
+      lowerScbGrantsToNetworkPolicy([grant], { ...opts, basePolicy: "deny-all" }).ok,
+      false,
+    );
     const denyAllWidened = lowerScbGrantsToNetworkPolicy([grant], {
       ...opts,
       basePolicy: "deny-all",
@@ -320,58 +399,333 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
       "api.example.test",
     ]);
 
-    // Object allow-list without bound host fails closed unless widenOuterPolicy: true
-    const objRefused = lowerScbGrantsToNetworkPolicy([grant], {
-      ...opts,
-      basePolicy: { allow: ["other.example.test"], subnets: { deny: ["10.0.0.0/8"] } },
-    });
-    assert.equal(objRefused.ok, false);
-    assert.equal(objRefused.error, "scb_grant_conflict");
-
-    // Object allow-list covering bound host via wildcard succeeds and preserves subnets
-    const objCovered = lowerScbGrantsToNetworkPolicy([grant], {
+    // Outer response rules (direct and inherited from covering wildcard) stay ahead of SCB rules
+    const adminDenyRule = {
+      match: { path: { startsWith: "/admin" } },
+      response: { statusCode: 403, contentType: "text/plain", body: "outer firewall deny" },
+    };
+    const wildcardRes = lowerScbGrantsToNetworkPolicy([grant], {
       ...opts,
       basePolicy: {
-        allow: ["*.example.test"],
+        allow: { "*.example.test": [adminDenyRule] },
         subnets: { deny: ["10.0.0.0/8"] },
       },
     });
-    assert.equal(objCovered.ok, true);
-    assert.deepEqual(objCovered.networkPolicy.subnets, { deny: ["10.0.0.0/8"] });
-    assert.ok("api.example.test" in objCovered.networkPolicy.allow);
-    assert.ok("*.example.test" in objCovered.networkPolicy.allow);
-  });
+    assert.equal(wildcardRes.ok, true);
+    assert.deepEqual(wildcardRes.networkPolicy.subnets, { deny: ["10.0.0.0/8"] });
+    assert.deepEqual(wildcardRes.networkPolicy.allow["api.example.test"][0], adminDenyRule);
+    assert.ok("transform" in wildcardRes.networkPolicy.allow["api.example.test"][1]);
 
-  it("rejects non-443 ports with scb_unsupported", () => {
-    const grant = makeGrant();
-    grant.profile.endpoints[0].port = 8443;
-    const res = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      nowMs: NOW_MS,
-    });
-    assert.equal(res.ok, false);
-    assert.equal(res.error, "scb_unsupported");
-    assert.deepEqual(res.missing_capabilities, ["scb.core"]);
-  });
+    // Outer forwardURL or transform ALWAYS fails closed — even with widenOuterPolicy: true!
+    for (const outerRule of [
+      { forwardURL: "https://proxy.example.com" },
+      { transform: [{ headers: { "X-Outer": "1" } }] },
+    ]) {
+      const blocked = lowerScbGrantsToNetworkPolicy([grant], {
+        ...opts,
+        widenOuterPolicy: true,
+        basePolicy: { allow: { "api.example.test": [outerRule] } },
+      });
+      assert.equal(blocked.ok, false);
+      assert.equal(blocked.error, "scb_grant_conflict");
+    }
 
-  it("mints cryptographically random placeholders when omitted and rejects colliding env[] names", () => {
-    const grant = makeGrant({
-      bindings: {
-        token: {
-          secret: { kind: "inline", value: "mint-secret-1" },
+    // Wildcard SCB grant overlapping narrower exact outer transform/response fails closed!
+    const wildGrant = makeGrant();
+    wildGrant.profile.endpoints[0].host = "*.example.test";
+    const wildVsExactOuter = lowerScbGrantsToNetworkPolicy([wildGrant], {
+      ...opts,
+      widenOuterPolicy: true,
+      basePolicy: {
+        allow: {
+          "*.example.test": [],
+          "api.example.test": [adminDenyRule],
         },
       },
     });
-    const res = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
+    assert.equal(wildVsExactOuter.ok, false);
+    assert.equal(wildVsExactOuter.error, "scb_grant_conflict");
+  });
+
+  it("expired inject grant does NOT emit an empty exact-host entry that would disable outer wildcard denials (Probe #2 P0-1)", () => {
+    const expiredInject = makeGrant({
+      mode: "inject",
+      expires_at: PAST_ISO,
+      bindings: { token: { secret: { kind: "inline", value: "expired-secret" } } },
+    });
+    const adminDenyRule = {
+      match: { path: { startsWith: "/admin" } },
+      response: { statusCode: 403, contentType: "text/plain", body: "outer deny" },
+    };
+
+    const res = lowerScbGrantsToNetworkPolicy([expiredInject], {
+      basePolicy: { allow: { "*.example.test": [adminDenyRule] } },
       nowMs: NOW_MS,
     });
     assert.equal(res.ok, true);
-    assert.match(res.guestEnv.API_TOKEN, /^scb_ph_v1_[A-Za-z0-9_-]{32}$/);
+    assert.equal(res.grants[0].expired, true);
+    assert.equal(res.nextExpiryMs, null);
+    // Must NOT insert "api.example.test": [] into allow!
+    assert.equal("api.example.test" in res.networkPolicy.allow, false);
+    assert.deepEqual(res.networkPolicy.allow["*.example.test"], [adminDenyRule]);
+  });
 
-    // Colliding env[] across two grants fails with scb_grant_conflict
+  it("rejects overlapping wildcard and exact grant hosts even with disjoint methods (Probe #2 exact-shadows-wildcard)", () => {
+    const exactGet = makeGrant({
+      grant_id: "gr-exact",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "exact-get",
+        credentials: [
+          { id: "tok", placements: [{ kind: "authorization", scheme: "bearer" }] },
+        ],
+        endpoints: [
+          { host: "api.example.test", rules: [{ action: "allow", methods: ["GET"] }] },
+        ],
+      },
+      bindings: { tok: { secret: { kind: "inline", value: "sec-exact" } } },
+    });
+    const wildPost = makeGrant({
+      grant_id: "gr-wild",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "wild-post",
+        credentials: [
+          { id: "tok", placements: [{ kind: "authorization", scheme: "bearer" }] },
+        ],
+        endpoints: [
+          { host: "*.example.test", rules: [{ action: "allow", methods: ["POST"] }] },
+        ],
+      },
+      bindings: { tok: { secret: { kind: "inline", value: "sec-wild" } } },
+    });
+
+    const res = lowerScbGrantsToNetworkPolicy([exactGet, wildPost], { nowMs: NOW_MS });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_grant_conflict");
+  });
+
+  it("merges Maintainer Phase 1 multi-credential inject grants with identical allowRules into one transform per rule", () => {
+    const aiGatewayInject = makeGrant({
+      grant_id: "ai-gateway",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "maintainer.ai-gateway",
+        credentials: [
+          { id: "token", placements: [{ kind: "authorization", scheme: "bearer" }] },
+          { id: "team", placements: [{ kind: "header", name: "x-vercel-ai-gateway-team" }] },
+        ],
+        endpoints: [
+          {
+            host: "ai-gateway.vercel.sh",
+            port: 443,
+            rules: [
+              {
+                action: "allow",
+                methods: ["GET", "POST"],
+                paths: ["/v1/**", "/claude-code/**"],
+              },
+            ],
+          },
+        ],
+      },
+      bindings: {
+        token: { secret: { kind: "inline", value: "vca_real_oauth_token" } },
+        team: { secret: { kind: "inline", value: "team_abc123" } },
+      },
+    });
+
+    const res = lowerScbGrantsToNetworkPolicy([aiGatewayInject], { nowMs: NOW_MS });
+    assert.equal(res.ok, true);
+    const rules = res.networkPolicy.allow["ai-gateway.vercel.sh"];
+    assert.equal(rules.length, 2);
+    for (const rule of rules) {
+      assert.deepEqual(rule.match.method, ["GET", "POST"]);
+      assert.deepEqual(rule.transform, [
+        {
+          headers: {
+            Authorization: "Bearer vca_real_oauth_token",
+            "x-vercel-ai-gateway-team": "team_abc123",
+          },
+        },
+      ]);
+    }
+    assert.ok(
+      res.degradations.some(
+        (d) =>
+          d.conformanceId === "SCB-16" &&
+          d.severity === "high" &&
+          d.confidentiality === "degraded",
+      ),
+    );
+  });
+
+  it("fails closed on mixed placeholder + inject on the same host (Maintainer Phase 2) and multi-slot placeholder hosts", () => {
+    // Mixed placeholder Bearer + inject team on ai-gateway.vercel.sh
+    const tokenGrant = makeGrant({
+      grant_id: "ai-gateway",
+      profile: {
+        spec_version: "0.1",
+        id: "maintainer.ai-gateway",
+        credentials: [
+          {
+            id: "token",
+            env: ["AI_GATEWAY_API_KEY"],
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [{ host: "ai-gateway.vercel.sh" }],
+      },
+    });
+    const teamGrant = makeGrant({
+      grant_id: "ai-gateway-team",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "maintainer.ai-gateway-team",
+        credentials: [
+          { id: "team", placements: [{ kind: "header", name: "x-vercel-ai-gateway-team" }] },
+        ],
+        endpoints: [{ host: "ai-gateway.vercel.sh" }],
+      },
+      bindings: { team: { secret: { kind: "inline", value: "team_abc123" } } },
+    });
+
+    const mixed = lowerScbGrantsToNetworkPolicy([tokenGrant, teamGrant], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(mixed.ok, false);
+    assert.equal(mixed.error, "scb_grant_conflict");
+
+    // Two distinct placeholder slots (Authorization + X-API-Key) on the same host
+    const apiKeyGrant = makeGrant({
+      grant_id: "gr-apikey",
+      profile: {
+        spec_version: "0.1",
+        id: "apikey-profile",
+        credentials: [
+          { id: "k", env: ["OTHER_KEY"], placements: [{ kind: "header", name: "X-API-Key" }] },
+        ],
+        endpoints: [{ host: "api.example.test" }],
+      },
+      bindings: {
+        k: {
+          placeholder: "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+          secret: { kind: "inline", value: "sec-apikey" },
+        },
+      },
+    });
+    const multiSlot = lowerScbGrantsToNetworkPolicy([makeGrant(), apiKeyGrant], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(multiSlot.ok, false);
+    assert.equal(multiSlot.error, "scb_grant_conflict");
+  });
+
+  it("emits 403 scb_grant_expired and scb_grant_revoked from secret-free tombstones[]", () => {
+    const tombstone = {
+      grantId: "gr-revoked",
+      hosts: ["api.example.test"],
+      placeholder: "scb_ph_v1_revokedplaceholder000001",
+      placements: [{ kind: "authorization", scheme: "bearer" }],
+      reason: "revoked",
+    };
+
+    // Fails closed under default placeholderStrategy: "fail-closed"
+    const refused = lowerScbGrantsToNetworkPolicy([], {
+      tombstones: [tombstone],
+      nowMs: NOW_MS,
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, "scb_unsupported");
+
+    // Emits 403 scb_grant_revoked under match-headers with zero secrets needed
+    const res = lowerScbGrantsToNetworkPolicy([], {
+      placeholderStrategy: "match-headers",
+      tombstones: [tombstone],
+      nowMs: NOW_MS,
+    });
+    assert.equal(res.ok, true);
+    const rules = res.networkPolicy.allow["api.example.test"];
+    assert.equal(rules.length, 1);
+    assert.equal(rules[0].response.statusCode, 403);
+    assert.equal(rules[0].response.body, '{"error":"scb_grant_revoked"}');
+
+    // Colliding tombstone placeholder with an active grant fails closed
+    const collision = lowerScbGrantsToNetworkPolicy([makeGrant()], {
+      placeholderStrategy: "match-headers",
+      tombstones: [
+        {
+          ...tombstone,
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+        },
+      ],
+      nowMs: NOW_MS,
+    });
+    assert.equal(collision.ok, false);
+    assert.equal(collision.error, "scb_grant_conflict");
+  });
+
+  it("preserves __proto__ header name safely during inject merging (Seat 1 F6)", () => {
+    const protoInject = makeGrant({
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "proto-test",
+        credentials: [
+          { id: "p", placements: [{ kind: "header", name: "__proto__" }] },
+        ],
+        endpoints: [{ host: "api.example.test" }],
+      },
+      bindings: { p: { secret: { kind: "inline", value: "proto-val" } } },
+    });
+    const res = lowerScbGrantsToNetworkPolicy([protoInject], { nowMs: NOW_MS });
+    assert.equal(res.ok, true);
+    const headers = res.networkPolicy.allow["api.example.test"][0].transform[0].headers;
+    assert.equal(Object.prototype.hasOwnProperty.call(headers, "__proto__"), true);
+    assert.equal(headers["__proto__"], "proto-val");
+  });
+
+  it("rejects non-443 ports, deny rules in all strategies, duplicate-host endpoints, and colliding env[] names", () => {
+    const badPort = makeGrant();
+    badPort.profile.endpoints[0].port = 8443;
+    const portRes = lowerScbGrantsToNetworkPolicy([badPort], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(portRes.ok, false);
+    assert.equal(portRes.error, "scb_unsupported");
+
+    // Deny rule rejected in match-headers too
+    const denyGrant = makeGrant();
+    denyGrant.profile.endpoints[0].rules = [
+      { action: "deny", paths: ["/admin/**"] },
+      { action: "allow", paths: ["/v1/**"] },
+    ];
+    const denyRes = lowerScbGrantsToNetworkPolicy([denyGrant], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(denyRes.ok, false);
+    assert.equal(denyRes.error, "scb_unsupported");
+    assert.deepEqual(denyRes.missing_capabilities, ["scb.l7_rules"]);
+
+    // Duplicate host in same profile
+    const dupHost = makeGrant();
+    dupHost.profile.endpoints.push({ host: "api.example.test" });
+    const dupHostRes = lowerScbGrantsToNetworkPolicy([dupHost], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(dupHostRes.ok, false);
+    assert.equal(dupHostRes.error, "scb_grant_conflict");
+
+    // Colliding env[] across grants
     const g1 = makeGrant({ grant_id: "gr-1" });
     const g2 = makeGrant({
       grant_id: "gr-2",
@@ -383,7 +737,6 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
       },
     });
     const envConflict = lowerScbGrantsToNetworkPolicy([g1, g2], {
-      target: "vercel-sandbox-v5",
       placeholderStrategy: "match-headers",
       nowMs: NOW_MS,
     });
@@ -434,186 +787,12 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
       },
     });
 
-    const opts = {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      emitMisboundDenyRules: true,
-      nowMs: NOW_MS,
-    };
-
+    const opts = { placeholderStrategy: "match-headers", nowMs: NOW_MS };
     const forward = lowerScbGrantsToNetworkPolicy([gA, gB], opts);
     const reversed = lowerScbGrantsToNetworkPolicy([gB, gA], opts);
     assert.equal(forward.ok, true);
     assert.equal(reversed.ok, true);
     assert.deepEqual(forward, reversed);
     assert.equal(JSON.stringify(forward), JSON.stringify(reversed));
-  });
-
-  it("handles allow-only rules on v2 and inject, and rejects deny rules on inject", () => {
-    const allowOnlyPlaceholder = makeGrant();
-    allowOnlyPlaceholder.profile.endpoints[0].rules = [
-      { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
-    ];
-    const v2Res = lowerScbGrantsToNetworkPolicy([allowOnlyPlaceholder], {
-      target: "vercel-sandbox-v2",
-      placeholderStrategy: "match-headers",
-      nowMs: NOW_MS,
-    });
-    assert.equal(v2Res.ok, true);
-    assert.ok(
-      v2Res.degradations.some(
-        (d) =>
-          d.conformanceId === "SCB-15" && d.code === "allow_only_no_403_catchall",
-      ),
-    );
-    assert.ok(
-      v2Res.degradations.some((d) => d.conformanceId === "SCB-16"),
-    );
-
-    const injectDeny = makeGrant({
-      mode: "inject",
-      bindings: {
-        token: { secret: { kind: "inline", value: "sec-inject" } },
-      },
-    });
-    injectDeny.profile.endpoints[0].rules = [
-      { action: "deny", methods: ["DELETE"], paths: ["/v1/**"] },
-    ];
-    const denyRes = lowerScbGrantsToNetworkPolicy([injectDeny], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "fail-closed",
-      nowMs: NOW_MS,
-    });
-    assert.equal(denyRes.ok, false);
-    assert.equal(denyRes.error, "scb_unsupported");
-    assert.deepEqual(denyRes.missing_capabilities, ["scb.l7_rules"]);
-  });
-
-  it("preserves outer basePolicy response denials ahead of lowered SCB rules and rejects conflicting non-response basePolicy rules", () => {
-    const grant = makeGrant();
-    const adminDenyRule = {
-      match: { path: { startsWith: "/admin" } },
-      response: { statusCode: 403, body: "outer firewall deny" },
-    };
-
-    // Exact host basePolicy denial stays FIRST (before SCB transform rules).
-    const exactRes = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      basePolicy: { allow: { "api.example.test": [adminDenyRule] } },
-      nowMs: NOW_MS,
-    });
-    assert.equal(exactRes.ok, true);
-    const exactRules = exactRes.networkPolicy.allow["api.example.test"];
-    assert.deepEqual(exactRules[0], adminDenyRule);
-    assert.ok("transform" in exactRules[1]);
-
-    // Covering wildcard basePolicy denial is inherited ahead of exact host SCB rules.
-    const wildcardRes = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      basePolicy: { allow: { "*.example.test": [adminDenyRule] } },
-      nowMs: NOW_MS,
-    });
-    assert.equal(wildcardRes.ok, true);
-    const inheritedRules = wildcardRes.networkPolicy.allow["api.example.test"];
-    assert.deepEqual(inheritedRules[0], adminDenyRule);
-    assert.ok("transform" in inheritedRules[1]);
-
-    // Existing non-response transform rule in basePolicy fails closed unless widenOuterPolicy: true.
-    const conflictingBase = {
-      allow: {
-        "api.example.test": [{ transform: [{ headers: { "X-Outer": "1" } }] }],
-      },
-    };
-    const refused = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      basePolicy: conflictingBase,
-      nowMs: NOW_MS,
-    });
-    assert.equal(refused.ok, false);
-    assert.equal(refused.error, "scb_grant_conflict");
-  });
-
-  it("orders wrong-slot misbound deny rules BEFORE match-headers transforms so valid Authorization does not shadow X-API-Key replay", () => {
-    const grant = makeGrant();
-    const res = lowerScbGrantsToNetworkPolicy([grant], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "match-headers",
-      emitMisboundDenyRules: true,
-      nowMs: NOW_MS,
-    });
-    assert.equal(res.ok, true);
-    const rules = res.networkPolicy.allow["api.example.test"];
-    const firstTransformIdx = rules.findIndex((r) => "transform" in r);
-    const xApiKeyMisboundIdx = rules.findIndex(
-      (r) =>
-        "response" in r &&
-        r.response.body === '{"error":"scb_placeholder_misbound"}' &&
-        r.match?.headers?.[0]?.key?.regex === "^(?i:x-api-key)$",
-    );
-    assert.ok(firstTransformIdx > 0);
-    assert.ok(xApiKeyMisboundIdx >= 0);
-    assert.ok(
-      xApiKeyMisboundIdx < firstTransformIdx,
-      "wrong-slot misbound 403 rule must precede match-headers transform",
-    );
-  });
-
-  it("merges same-host unguarded multi-slot inject grants into one transform and rejects non-mergeable overlapping multi-slot inject grants", () => {
-    const gAuth = makeGrant({
-      grant_id: "gr-auth",
-      mode: "inject",
-      bindings: { token: { secret: { kind: "inline", value: "sec-auth" } } },
-    });
-    const gApiKey = makeGrant({
-      grant_id: "gr-apikey",
-      mode: "inject",
-      profile: {
-        spec_version: "0.1",
-        id: "apikey-profile",
-        credentials: [
-          {
-            id: "api_key",
-            placements: [{ kind: "header", name: "X-API-Key" }],
-          },
-        ],
-        endpoints: [{ host: "api.example.test", port: 443 }],
-      },
-      bindings: { api_key: { secret: { kind: "inline", value: "sec-key" } } },
-    });
-
-    // Exact same host, both unguarded -> merged into a single transform rule with BOTH headers!
-    const merged = lowerScbGrantsToNetworkPolicy([gAuth, gApiKey], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "fail-closed",
-      nowMs: NOW_MS,
-    });
-    assert.equal(merged.ok, true);
-    const rules = merged.networkPolicy.allow["api.example.test"];
-    assert.equal(rules.length, 1);
-    assert.deepEqual(rules[0], {
-      transform: [
-        {
-          headers: {
-            Authorization: "Bearer sec-auth",
-            "X-API-Key": "sec-key",
-          },
-        },
-      ],
-    });
-
-    // Overlapping wildcard host on different slot -> cannot merge safely under first-match-wins -> scb_grant_conflict!
-    const gWildcard = structuredClone(gApiKey);
-    gWildcard.grant_id = "gr-wildcard";
-    gWildcard.profile.endpoints[0].host = "*.example.test";
-    const conflict = lowerScbGrantsToNetworkPolicy([gAuth, gWildcard], {
-      target: "vercel-sandbox-v5",
-      placeholderStrategy: "fail-closed",
-      nowMs: NOW_MS,
-    });
-    assert.equal(conflict.ok, false);
-    assert.equal(conflict.error, "scb_grant_conflict");
   });
 });

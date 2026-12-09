@@ -11,11 +11,13 @@ export {
 export { lowerScbGrantsToNetworkPolicy } from "./lower.ts";
 
 export {
+  DEFAULT_PLACEHOLDER_PREFIX,
   computeRequiredCapabilities,
   isHeaderBasedPlacement,
   isValidGuestFilePath,
   isValidPlaceholderValue,
   isValidRfc3339Timestamp,
+  mintScbPlaceholder,
   sortCapabilities,
   validateScbGrant,
 } from "./validate.ts";
@@ -25,12 +27,11 @@ export type {
   LowerOptions,
   LowerResult,
   LowerSuccess,
-  LowerTarget,
+  LowerTombstone,
   LoweredDegradation,
+  LoweredDegradationCode,
   LoweredGrantSummary,
-  LoweredGrantTimer,
   LoweredGuestFile,
-  MintPlaceholderContext,
   NetworkPolicy,
   NetworkPolicyKeyValueMatcher,
   NetworkPolicyMatch,
@@ -52,6 +53,7 @@ export type {
   ScbFileTemplate,
   ScbGrant,
   ScbGrantMode,
+  ScbHeaderLikePlacement,
   ScbHeaderPlacement,
   ScbHttpRule,
   ScbInlineSecret,

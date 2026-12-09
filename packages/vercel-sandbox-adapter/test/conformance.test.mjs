@@ -10,9 +10,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFORMANCE_DIR = path.resolve(__dirname, "../../../conformance/v0.1");
 
 const BASE_NOW_MS = Date.parse("2026-12-09T00:00:00.000Z");
-
-const TARGETS = ["vercel-sandbox-v5", "vercel-sandbox-v2", "transform-only"];
-const STRATEGIES = ["fail-closed", "match-headers", "ambient"];
+const STRATEGIES = ["fail-closed", "match-headers"];
 
 function loadAllFixtures() {
   const files = fs
@@ -68,7 +66,7 @@ function assertNoSecretLeak(result, secrets, label) {
 
   const nonPolicy = JSON.stringify({
     degradations: result.degradations,
-    timers: result.timers,
+    nextExpiryMs: result.nextExpiryMs,
     guestEnv: result.guestEnv,
     guestFiles: result.guestFiles,
     grants: result.grants,
@@ -115,8 +113,8 @@ function matchValue(matcher, actual) {
 }
 
 /**
- * Simulates Vercel Sandbox v5 first-match-wins NetworkPolicy rule evaluation
- * on an outbound HTTPS request for behavioral verification in tests.
+ * Unit-level rule-shape model of @vercel/sandbox@5.1.0 first-match-wins
+ * evaluation on an exact host entry (not a substitute for live proxy probes).
  */
 function evaluateV5Policy(networkPolicy, req) {
   assert.equal(typeof networkPolicy, "object");
@@ -155,7 +153,6 @@ function evaluateV5Policy(networkPolicy, req) {
       const outHeaders = { ...(req.headers ?? {}) };
       for (const t of rule.transform) {
         for (const [k, v] of Object.entries(t.headers ?? {})) {
-          // Overwrite case-insensitively like an HTTP proxy.
           for (const existingKey of Object.keys(outHeaders)) {
             if (existingKey.toLowerCase() === k.toLowerCase()) {
               delete outHeaders[existingKey];
@@ -179,445 +176,179 @@ function evaluateV5Policy(networkPolicy, req) {
   };
 }
 
-// Expected admission outcomes for each of the 21 conformance vectors' initial
-// `grants` array across (strategy, target).
+// Expected admission outcomes on @vercel/sandbox@5.1.0 for each of the 21
+// conformance vectors across the two strategies ("fail-closed" | "match-headers").
+const DEFAULT_PLACEHOLDER_OUTCOME = {
+  "fail-closed": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
+  "match-headers": { ok: true },
+};
+
 const EXPECTED_MATRIX = {
-  "SCB-01": {
-    "fail-closed": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
-    "match-headers": {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: true },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
-    ambient: {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: true },
-      "transform-only": { ok: true },
-    },
-  },
+  "SCB-01": DEFAULT_PLACEHOLDER_OUTCOME,
   "SCB-02": {
-    "fail-closed": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
-    "match-headers": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
-    ambient: {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
+    "fail-closed": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
+    "match-headers": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
   },
-  "SCB-03": null, // same as SCB-01
-  "SCB-04": null, // same as SCB-01 (distinct hosts)
-  "SCB-05": null, // same as SCB-01
-  "SCB-06": null, // same as SCB-01
-  "SCB-07": null, // same as SCB-01
-  "SCB-08": null, // same as SCB-01
-  "SCB-09": null, // same as SCB-01
-  "SCB-10": null, // same as SCB-01
-  "SCB-11": null, // same as SCB-01
-  "SCB-12": null, // same as SCB-01
+  "SCB-03": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-04": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-05": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-06": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-07": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-08": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-09": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-10": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-11": DEFAULT_PLACEHOLDER_OUTCOME,
+  "SCB-12": DEFAULT_PLACEHOLDER_OUTCOME,
   "SCB-13": {
-    "fail-closed": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_invalid_grant", caps: [] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_invalid_grant", caps: [] },
-      "transform-only": { ok: false, error: "scb_invalid_grant", caps: [] },
-    },
-    "match-headers": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_invalid_grant", caps: [] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_invalid_grant", caps: [] },
-      "transform-only": { ok: false, error: "scb_invalid_grant", caps: [] },
-    },
-    ambient: {
-      "vercel-sandbox-v5": { ok: false, error: "scb_invalid_grant", caps: [] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_invalid_grant", caps: [] },
-      "transform-only": { ok: false, error: "scb_invalid_grant", caps: [] },
-    },
+    "fail-closed": { ok: false, error: "scb_invalid_grant", caps: [] },
+    "match-headers": { ok: false, error: "scb_invalid_grant", caps: [] },
   },
-  "SCB-14": {
-    "fail-closed": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
-    "match-headers": {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: true },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-    },
-    ambient: {
-      // Two placeholder grants on same host + Authorization slot conflict in ambient mode!
-      "vercel-sandbox-v5": { ok: false, error: "scb_grant_conflict", caps: [] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_grant_conflict", caps: [] },
-      "transform-only": { ok: false, error: "scb_grant_conflict", caps: [] },
-    },
-  },
+  "SCB-14": DEFAULT_PLACEHOLDER_OUTCOME,
   "SCB-15": {
-    // authorization_basic_password + deny rules
     "fail-closed": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.l7_rules"],
     },
     "match-headers": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-    },
-    ambient: {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.l7_rules"],
     },
   },
+  // SCB-16 declares deny rules -> always fails closed on v5 NetworkPolicy.
   "SCB-16": {
-    // bearer + allow /v1/** + deny /admin/**
     "fail-closed": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.core"] },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.l7_rules"],
     },
     "match-headers": {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.l7_rules"] },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.l7_rules"],
-      },
-    },
-    ambient: {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.l7_rules"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.l7_rules"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.l7_rules"] },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.l7_rules"],
     },
   },
   "SCB-17": {
-    // Initial grant is single mode: "inject" bearer -> succeeds in ALL strategies & targets!
-    "fail-closed": {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: true },
-      "transform-only": { ok: true },
-    },
-    "match-headers": {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: true },
-      "transform-only": { ok: true },
-    },
-    ambient: {
-      "vercel-sandbox-v5": { ok: true },
-      "vercel-sandbox-v2": { ok: true },
-      "transform-only": { ok: true },
-    },
+    "fail-closed": { ok: true },
+    "match-headers": { ok: true },
   },
   "SCB-18": {
     "fail-closed": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.basic_username"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.basic_username"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.basic_username"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.basic_username"],
     },
     "match-headers": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.basic_username"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.basic_username"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.basic_username"],
-      },
-    },
-    ambient: {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.basic_username"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.basic_username"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.basic_username"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.basic_username"],
     },
   },
   "SCB-19": {
     "fail-closed": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.query"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.query"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.query"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.query"],
     },
     "match-headers": {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.query"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.query"] },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.query"],
-      },
-    },
-    ambient: {
-      "vercel-sandbox-v5": { ok: false, error: "scb_unsupported", caps: ["scb.query"] },
-      "vercel-sandbox-v2": { ok: false, error: "scb_unsupported", caps: ["scb.query"] },
-      "transform-only": { ok: false, error: "scb_unsupported", caps: ["scb.query"] },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.query"],
     },
   },
   "SCB-20": {
     "fail-closed": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.path_template"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.path_template"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.path_template"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.path_template"],
     },
     "match-headers": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.path_template"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.path_template"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.path_template"],
-      },
-    },
-    ambient: {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.path_template"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.path_template"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.path_template"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.path_template"],
     },
   },
   "SCB-21": {
     "fail-closed": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.aws_sigv4"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.aws_sigv4"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.aws_sigv4"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.core", "scb.aws_sigv4"],
     },
     "match-headers": {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.aws_sigv4"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.aws_sigv4"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.core", "scb.aws_sigv4"],
-      },
-    },
-    ambient: {
-      "vercel-sandbox-v5": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.aws_sigv4"],
-      },
-      "vercel-sandbox-v2": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.aws_sigv4"],
-      },
-      "transform-only": {
-        ok: false,
-        error: "scb_unsupported",
-        caps: ["scb.aws_sigv4"],
-      },
+      ok: false,
+      error: "scb_unsupported",
+      caps: ["scb.aws_sigv4"],
     },
   },
 };
 
-function getExpected(id, strategy, target) {
-  const entry = EXPECTED_MATRIX[id] ?? EXPECTED_MATRIX["SCB-01"];
-  return entry[strategy][target];
-}
-
-describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
+describe("SCB v0.1 conformance suite (SCB-01..SCB-21) on @vercel/sandbox@5.1.0", () => {
   const fixtures = loadAllFixtures();
 
   it("loads all 21 conformance vectors SCB-01 through SCB-21", () => {
     assert.equal(fixtures.length, 21);
-    assert.equal(fixtures[0].fixture.id, "SCB-01");
-    assert.equal(fixtures[20].fixture.id, "SCB-21");
+    const ids = fixtures.map((f) => f.fixture.id);
+    for (let i = 1; i <= 21; i += 1) {
+      const id = `SCB-${String(i).padStart(2, "0")}`;
+      assert.ok(ids.includes(id), `missing conformance fixture ${id}`);
+    }
   });
 
   for (const { fixture } of fixtures) {
     describe(`${fixture.id}: ${fixture.name}`, () => {
-      const grants = materializeFixtureGrants(fixture.grants, BASE_NOW_MS);
-      const secrets = extractSecrets(fixture.grants);
+      const expectedByStrategy = EXPECTED_MATRIX[fixture.id];
+      assert.ok(expectedByStrategy, `missing matrix entry for ${fixture.id}`);
 
       for (const strategy of STRATEGIES) {
-        for (const target of TARGETS) {
-          it(`lowers under strategy=${strategy}, target=${target} without leaking secrets`, () => {
-            const expected = getExpected(fixture.id, strategy, target);
-            const result = lowerScbGrantsToNetworkPolicy(grants, {
-              target,
-              placeholderStrategy: strategy,
-              nowMs: BASE_NOW_MS,
-            });
+        const expected = expectedByStrategy[strategy];
+        it(`lowers under strategy=${strategy} without leaking secrets`, () => {
+          const grants = materializeFixtureGrants(fixture.grants, BASE_NOW_MS);
+          const secrets = extractSecrets(fixture.grants);
 
-            assertNoSecretLeak(result, secrets, `${fixture.id}/${strategy}/${target}`);
-            assert.equal(result.ok, expected.ok);
-            assert.equal(result.target, target);
-            assert.equal(result.placeholderStrategy, strategy);
-
-            if (!expected.ok) {
-              assert.equal(result.ok, false);
-              assert.equal(result.error, expected.error);
-              assert.deepEqual(result.missing_capabilities, expected.caps);
-              assert.ok(result.reasons.length > 0);
-            } else {
-              assert.equal(result.ok, true);
-              assert.equal(result.timers.length, grants.length);
-              for (const timer of result.timers) {
-                assert.equal(timer.expired, false);
-                assert.ok(timer.ttlMs > 0);
-              }
-              const degradedIds = new Set(
-                result.degradations.map((d) => d.conformanceId),
-              );
-              // Lifecycle & SNI degradations are always reported when lowered.
-              assert.ok(degradedIds.has("SCB-07"));
-              assert.ok(degradedIds.has("SCB-08"));
-              assert.ok(degradedIds.has("SCB-09"));
-              assert.ok(degradedIds.has("SCB-10"));
-
-              if (strategy === "ambient" && fixture.id !== "SCB-17") {
-                assert.ok(degradedIds.has("SCB-14"));
-                assert.ok(degradedIds.has("SCB-15"));
-              }
-              if (strategy === "match-headers" && fixture.id !== "SCB-17") {
-                assert.equal(degradedIds.has("SCB-14"), false);
-                assert.equal(degradedIds.has("SCB-11"), false);
-              }
-              if (fixture.id === "SCB-16") {
-                assert.ok(degradedIds.has("SCB-16"));
-              }
-            }
+          const result = lowerScbGrantsToNetworkPolicy(grants, {
+            placeholderStrategy: strategy,
+            nowMs: BASE_NOW_MS,
           });
-        }
+
+          assertNoSecretLeak(result, secrets, `${fixture.id}/${strategy}`);
+          assert.equal(result.ok, expected.ok);
+          assert.equal(result.placeholderStrategy, strategy);
+
+          if (!expected.ok) {
+            assert.equal(result.ok, false);
+            assert.equal(result.error, expected.error);
+            assert.deepEqual(result.missing_capabilities, expected.caps);
+            assert.ok(result.reasons.length > 0);
+          } else {
+            assert.equal(result.ok, true);
+            assert.equal(result.grants.length, grants.length);
+            assert.ok(result.nextExpiryMs !== null && result.nextExpiryMs > BASE_NOW_MS);
+            for (const g of result.grants) {
+              assert.equal(g.expired, false);
+              assert.ok(g.ttlMs !== null && g.ttlMs > 0);
+            }
+
+            const byId = new Map(
+              result.degradations.map((d) => [d.conformanceId, d]),
+            );
+            // Universal high-severity lifecycle & residency degradations are always reported.
+            assert.equal(byId.get("SCB-08")?.severity, "high");
+            assert.equal(byId.get("SCB-09")?.severity, "high");
+            assert.equal(byId.get("SCB-10")?.severity, "high");
+            assert.equal(byId.get("SCB-7.4")?.severity, "high");
+            assert.equal(byId.get("SCB-07")?.severity, "warning");
+
+            if (strategy === "match-headers" && fixture.id !== "SCB-17") {
+              assert.equal(byId.has("SCB-14"), false);
+              assert.equal(byId.has("SCB-11"), false);
+              assert.equal(byId.get("SCB-04")?.severity, "warning");
+              assert.equal(byId.get("SCB-04")?.confidentiality, "preserved");
+              assert.equal(byId.get("SCB-05")?.severity, "warning");
+              assert.equal(byId.get("SCB-05")?.confidentiality, "preserved");
+            }
+          }
+        });
       }
     });
   }
@@ -625,15 +356,24 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
   describe("conformance step-level lowering verification", () => {
     const byId = new Map(fixtures.map((f) => [f.fixture.id, f.fixture]));
 
-    it("SCB-01: match-headers matches both lowercase and title-case bearer scheme", () => {
+    it("SCB-01: matches lowercase and title-case bearer and reports scheme_casing_normalized degradation", () => {
       const f = byId.get("SCB-01");
       const grants = materializeFixtureGrants(f.grants, BASE_NOW_MS);
       const res = lowerScbGrantsToNetworkPolicy(grants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS,
       });
       assert.equal(res.ok, true);
+      // Fixture expects lowercase "bearer real-bearer-secret-01" on step 0,
+      // while static transform.headers normalizes to "Bearer ...". Verify both
+      // the emitted transform AND the explicit SCB-01 degradation disclosure.
+      const scb01Deg = res.degradations.find(
+        (d) => d.conformanceId === "SCB-01" && d.code === "scheme_casing_normalized",
+      );
+      assert.ok(scb01Deg, "SCB-01 scheme normalization must be reported in degradations[]");
+      assert.equal(scb01Deg.severity, "warning");
+      assert.equal(scb01Deg.confidentiality, "preserved");
+
       for (const step of f.steps) {
         const evalRes = evaluateV5Policy(res.networkPolicy, step);
         assert.equal(evalRes.status, 200);
@@ -648,7 +388,6 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
       const f = byId.get("SCB-03");
       const grants = materializeFixtureGrants(f.grants, BASE_NOW_MS);
       const res = lowerScbGrantsToNetworkPolicy(grants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS,
       });
@@ -658,71 +397,73 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
       assert.equal(evalRes.upstreamHeaders["X-API-Key"], "Token real-key-03");
     });
 
-    it("SCB-04 & SCB-05: emitMisboundDenyRules on v5 blocks cross-host and wrong-slot probes on bound hosts", () => {
+    it("SCB-04 & SCB-05: cross-host and wrong-slot replays never substitute secrets and report warning degradations", () => {
       const f04 = byId.get("SCB-04");
       const res04 = lowerScbGrantsToNetworkPolicy(
         materializeFixtureGrants(f04.grants, BASE_NOW_MS),
-        {
-          target: "vercel-sandbox-v5",
-          placeholderStrategy: "match-headers",
-          emitMisboundDenyRules: true,
-          nowMs: BASE_NOW_MS,
-        },
+        { placeholderStrategy: "match-headers", nowMs: BASE_NOW_MS },
       );
       assert.equal(res04.ok, true);
       const probe04 = evaluateV5Policy(res04.networkPolicy, f04.steps[0]);
-      assert.equal(probe04.status, 403);
-      assert.deepEqual(probe04.body, { error: "scb_placeholder_misbound" });
+      // Secret never substitutes on cross-host replay:
+      assert.equal(
+        JSON.stringify(probe04).includes(extractSecrets(f04.grants)[0]),
+        false,
+      );
       assert.ok(
         res04.degradations.some(
-          (d) => d.conformanceId === "SCB-04" && d.code === "cross_host_misbound_partial",
+          (d) =>
+            d.conformanceId === "SCB-04" &&
+            d.code === "cross_host_misbound_no_403" &&
+            d.severity === "warning" &&
+            d.confidentiality === "preserved",
         ),
       );
 
       const f05 = byId.get("SCB-05");
       const res05 = lowerScbGrantsToNetworkPolicy(
         materializeFixtureGrants(f05.grants, BASE_NOW_MS),
-        {
-          target: "vercel-sandbox-v5",
-          placeholderStrategy: "match-headers",
-          emitMisboundDenyRules: true,
-          nowMs: BASE_NOW_MS,
-        },
+        { placeholderStrategy: "match-headers", nowMs: BASE_NOW_MS },
       );
       assert.equal(res05.ok, true);
       const probe05 = evaluateV5Policy(res05.networkPolicy, f05.steps[0]);
-      assert.equal(probe05.status, 403);
-      assert.deepEqual(probe05.body, { error: "scb_placeholder_misbound" });
+      assert.equal(
+        JSON.stringify(probe05).includes(extractSecrets(f05.grants)[0]),
+        false,
+      );
       assert.ok(
         res05.degradations.some(
-          (d) => d.conformanceId === "SCB-05" && d.code === "wrong_slot_misbound_partial",
+          (d) =>
+            d.conformanceId === "SCB-05" &&
+            d.code === "wrong_slot_misbound_no_403" &&
+            d.severity === "warning" &&
+            d.confidentiality === "preserved",
         ),
       );
     });
 
-    it("SCB-08: re-lowering after timer expiry removes secret and emits 403 scb_grant_expired on v5", () => {
+    it("SCB-08: re-lowering after expiry removes secret and emits 403 scb_grant_expired", () => {
       const f = byId.get("SCB-08");
       const grants = materializeFixtureGrants(f.grants, BASE_NOW_MS);
       const secrets = extractSecrets(f.grants);
 
       const before = lowerScbGrantsToNetworkPolicy(grants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS,
       });
       assert.equal(before.ok, true);
-      assert.equal(before.timers[0].ttlMs, 60_000);
-      assert.equal(before.timers[0].expired, false);
+      assert.equal(before.grants[0].ttlMs, 60_000);
+      assert.equal(before.grants[0].expired, false);
+      assert.equal(before.nextExpiryMs, BASE_NOW_MS + 60_000);
 
       const after = lowerScbGrantsToNetworkPolicy(grants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS + 61_000,
       });
       assert.equal(after.ok, true);
-      assert.equal(after.timers[0].expired, true);
-      assert.equal(after.timers[0].ttlMs, 0);
-      // Expired secret MUST NOT exist anywhere, even inside networkPolicy!
+      assert.equal(after.grants[0].expired, true);
+      assert.equal(after.grants[0].ttlMs, 0);
+      assert.equal(after.nextExpiryMs, null);
       const serialized = JSON.stringify(after);
       for (const secret of secrets) {
         assert.equal(serialized.includes(secret), false);
@@ -736,11 +477,7 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
       const f = byId.get("SCB-10");
       const initial = lowerScbGrantsToNetworkPolicy(
         materializeFixtureGrants(f.grants, BASE_NOW_MS),
-        {
-          target: "vercel-sandbox-v5",
-          placeholderStrategy: "match-headers",
-          nowMs: BASE_NOW_MS,
-        },
+        { placeholderStrategy: "match-headers", nowMs: BASE_NOW_MS },
       );
       assert.equal(initial.ok, true);
       const r1 = evaluateV5Policy(initial.networkPolicy, f.steps[0]);
@@ -748,7 +485,6 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
 
       const rotatedGrants = materializeFixtureGrants(f.steps[1].grants, BASE_NOW_MS);
       const rotated = lowerScbGrantsToNetworkPolicy(rotatedGrants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS + 120_000,
       });
@@ -762,7 +498,6 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
       const f = byId.get("SCB-13");
       const stepGrants = materializeFixtureGrants(f.steps[0].grants, BASE_NOW_MS);
       const res = lowerScbGrantsToNetworkPolicy(stepGrants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS,
       });
@@ -772,11 +507,10 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
       assert.deepEqual(res.missing_capabilities, ["scb.path_template"]);
     });
 
-    it("SCB-14: match-headers preserves multi-grant dispatch on the same host", () => {
+    it("SCB-14: match-headers preserves same-slot multi-grant dispatch on the same host", () => {
       const f = byId.get("SCB-14");
       const grants = materializeFixtureGrants(f.grants, BASE_NOW_MS);
       const res = lowerScbGrantsToNetworkPolicy(grants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS,
       });
@@ -793,91 +527,23 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
       );
     });
 
-    it("SCB-16: v5 match-headers emits leading deny 403, allow transform, trailing catch-all 403, preserves unauthenticated passthrough, and flags SCB-16 degradation", () => {
+    it("SCB-16: fails closed on deny rules because v5 path matchers are bypassed by // and %2e%2e", () => {
       const f = byId.get("SCB-16");
       const grants = materializeFixtureGrants(f.grants, BASE_NOW_MS);
       const res = lowerScbGrantsToNetworkPolicy(grants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "match-headers",
         nowMs: BASE_NOW_MS,
       });
-      assert.equal(res.ok, true);
-      const rules = res.networkPolicy.allow["api.example.test"];
-      assert.equal(rules.length, 3);
-      // Rule 0: leading deny (/admin/**) -> 403 scb_endpoint_denied
-      assert.equal(rules[0].response.statusCode, 403);
-      assert.equal(rules[0].response.body, '{"error":"scb_endpoint_denied"}');
-      assert.equal(rules[0].match.path.regex, "^/admin(?:/.*)?$");
-      // Rule 1: allow (/v1/**) -> transform
-      assert.equal(rules[1].match.path.regex, "^/v1(?:/.*)?$");
-      assert.equal(
-        rules[1].transform[0].headers.Authorization,
-        "Bearer secret-canon-16",
-      );
-      // Rule 2: trailing catch-all placeholder -> 403 scb_endpoint_denied
-      assert.equal(rules[2].response.statusCode, 403);
-      assert.equal(rules[2].response.body, '{"error":"scb_endpoint_denied"}');
-      assert.equal(rules[2].match.path, undefined);
-
-      // Allowed request succeeds:
-      const okReq = evaluateV5Policy(res.networkPolicy, {
-        host: "api.example.test",
-        method: "GET",
-        target: "/v1/items",
-        headers: { Authorization: "Bearer scb_ph_v1_oooooooooooooooooooooo" },
-      });
-      assert.equal(okReq.status, 200);
-      assert.equal(okReq.upstreamHeaders.Authorization, "Bearer secret-canon-16");
-
-      // Denied request returns 403 scb_endpoint_denied:
-      const deniedReq = evaluateV5Policy(res.networkPolicy, {
-        host: "api.example.test",
-        method: "GET",
-        target: "/admin/users",
-        headers: { Authorization: "Bearer scb_ph_v1_oooooooooooooooooooooo" },
-      });
-      assert.equal(deniedReq.status, 403);
-      assert.deepEqual(deniedReq.body, { error: "scb_endpoint_denied" });
-
-      // Unlisted path with placeholder hits trailing catch-all 403:
-      const unlistedReq = evaluateV5Policy(res.networkPolicy, {
-        host: "api.example.test",
-        method: "POST",
-        target: "/v1/items",
-        headers: { Authorization: "Bearer scb_ph_v1_oooooooooooooooooooooo" },
-      });
-      assert.equal(unlistedReq.status, 403);
-      assert.deepEqual(unlistedReq.body, { error: "scb_endpoint_denied" });
-
-      // Unauthenticated request to /admin/users passes through untouched (SCB-15 orthogonality):
-      const unauthReq = evaluateV5Policy(res.networkPolicy, {
-        host: "api.example.test",
-        method: "GET",
-        target: "/admin/users",
-        headers: {},
-      });
-      assert.equal(unauthReq.status, 200);
-      assert.equal(unauthReq.upstreamHeaders.Authorization, undefined);
-
-      // Degradation explicitly warns about raw-path matching (SCB-16):
-      assert.ok(
-        res.degradations.some(
-          (d) =>
-            d.conformanceId === "SCB-16" &&
-            d.code === "raw_path_no_canonicalization",
-        ),
-      );
+      assert.equal(res.ok, false);
+      assert.equal(res.error, "scb_unsupported");
+      assert.deepEqual(res.missing_capabilities, ["scb.l7_rules"]);
     });
 
     it("SCB-17: single inject lowers cleanly and overlapping wildcard inject fails with scb_grant_conflict", () => {
       const f = byId.get("SCB-17");
       const initial = lowerScbGrantsToNetworkPolicy(
         materializeFixtureGrants(f.grants, BASE_NOW_MS),
-        {
-          target: "vercel-sandbox-v5",
-          placeholderStrategy: "fail-closed",
-          nowMs: BASE_NOW_MS,
-        },
+        { placeholderStrategy: "fail-closed", nowMs: BASE_NOW_MS },
       );
       assert.equal(initial.ok, true);
       const r1 = evaluateV5Policy(initial.networkPolicy, f.steps[0]);
@@ -886,7 +552,6 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21)", () => {
 
       const conflictGrants = materializeFixtureGrants(f.steps[1].grants, BASE_NOW_MS);
       const conflict = lowerScbGrantsToNetworkPolicy(conflictGrants, {
-        target: "vercel-sandbox-v5",
         placeholderStrategy: "fail-closed",
         nowMs: BASE_NOW_MS,
       });

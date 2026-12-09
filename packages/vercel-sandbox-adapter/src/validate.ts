@@ -13,6 +13,10 @@ import type {
   ValidateGrantResult,
 } from "./types.ts";
 
+export const DEFAULT_PLACEHOLDER_PREFIX = "scb_ph_v1_";
+const BASE64URL_ALPHABET =
+  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
 const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -20,7 +24,9 @@ const PLACEHOLDER_PREFIX_RE = /^[A-Za-z0-9_-]{1,32}$/;
 const PLACEHOLDER_VALUE_RE = /^[A-Za-z0-9_-]{23,160}$/;
 const HTTP_METHOD_RE = /^[A-Z0-9_-]+$/;
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const HEADER_UNSAFE_RE = /[\r\n\0]/;
+const HEADER_VALUE_UNSAFE_RE = /[^\x20-\x7e]/;
+const CONTROL_BYTE_RE = /[\x00-\x1f\x7f]/;
+const QUERY_PARAM_UNSAFE_RE = /[&=?#\s\x00-\x1f\x7f]/;
 const RFC3339_RE =
   /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 
@@ -154,6 +160,39 @@ export function isValidRfc3339Timestamp(value: string): boolean {
   return Number.isFinite(Date.parse(value));
 }
 
+function encodeBase64Url24(bytes: Uint8Array): string {
+  // Encodes 24 bytes (192 bits, multiple of 3) into 32 unpadded base64url chars.
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i] ?? 0;
+    const b1 = bytes[i + 1] ?? 0;
+    const b2 = bytes[i + 2] ?? 0;
+    out += BASE64URL_ALPHABET[(b0 >> 2) & 0x3f] ?? "";
+    out += BASE64URL_ALPHABET[((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f)] ?? "";
+    out += BASE64URL_ALPHABET[((b1 & 0x0f) << 2) | ((b2 >> 6) & 0x03)] ?? "";
+    out += BASE64URL_ALPHABET[b2 & 0x3f] ?? "";
+  }
+  return out;
+}
+
+/**
+ * Mints a cryptographically random SCB v0.1 placeholder (192-bit base64url body)
+ * for host-side grant admission (§5.1). Call this once during admission and persist
+ * the minted placeholder across rotations, expiry re-lowering, and resume.
+ */
+export function mintScbPlaceholder(
+  prefix: string = DEFAULT_PLACEHOLDER_PREFIX,
+): string {
+  if (typeof prefix !== "string" || !PLACEHOLDER_PREFIX_RE.test(prefix)) {
+    throw new RangeError(
+      "placeholder_prefix must match SCB placeholder-prefix grammar (1..32 ASCII alphanumeric/_/-)",
+    );
+  }
+  const bytes = new Uint8Array(24);
+  globalThis.crypto.getRandomValues(bytes);
+  return `${prefix}${encodeBase64Url24(bytes)}`;
+}
+
 export function isValidPlaceholderValue(
   value: string,
   expectedPrefix?: string,
@@ -175,10 +214,10 @@ export function isValidGuestFilePath(filePath: string): boolean {
   if (typeof filePath !== "string" || filePath.length === 0) {
     return false;
   }
-  if (filePath.includes("\0")) {
+  if (CONTROL_BYTE_RE.test(filePath) || filePath.includes("\\")) {
     return false;
   }
-  const segments = filePath.split(/[\\/]/);
+  const segments = filePath.split("/");
   return !segments.some((seg) => seg === "..");
 }
 
@@ -313,9 +352,9 @@ function validatePlacement(
         return null;
       }
       if (raw.prefix !== undefined) {
-        if (typeof raw.prefix !== "string" || HEADER_UNSAFE_RE.test(raw.prefix)) {
+        if (typeof raw.prefix !== "string" || HEADER_VALUE_UNSAFE_RE.test(raw.prefix)) {
           reasons.push(
-            `${path}.prefix: must be a string without CR, LF, or NUL bytes`,
+            `${path}.prefix: must be printable ASCII without control bytes`,
           );
           return null;
         }
@@ -323,8 +362,14 @@ function validatePlacement(
       return raw as ScbPlacement;
     }
     case "query": {
-      if (typeof raw.param !== "string" || raw.param.length === 0) {
-        reasons.push(`${path}.param: must be a non-empty query parameter name`);
+      if (
+        typeof raw.param !== "string" ||
+        raw.param.length === 0 ||
+        QUERY_PARAM_UNSAFE_RE.test(raw.param)
+      ) {
+        reasons.push(
+          `${path}.param: must be a non-empty query parameter name without delimiters or control bytes`,
+        );
         return null;
       }
       return raw as ScbPlacement;
@@ -433,9 +478,9 @@ function validateCredential(
             typeof file.mode !== "number" ||
             !Number.isInteger(file.mode) ||
             file.mode < 0 ||
-            file.mode > 0o7777
+            file.mode > 0o777
           ) {
-            reasons.push(`${filePath}.mode: must be an integer file mode (0..0o7777)`);
+            reasons.push(`${filePath}.mode: must be an integer file mode (0..0o777)`);
           }
         }
       }
@@ -698,6 +743,7 @@ function validateBindings(
     }
     checkUnknownKeys(binding, BINDING_KEYS, bPath, reasons);
 
+    const expectedPrefix = cred.placeholder_prefix ?? DEFAULT_PLACEHOLDER_PREFIX;
     if (mode === "inject") {
       if (binding.placeholder !== undefined) {
         reasons.push(
@@ -707,16 +753,16 @@ function validateBindings(
     } else if (binding.placeholder === undefined) {
       if (requirePlaceholders) {
         reasons.push(
-          `${bPath}.placeholder: required in Resolved Proxy Grant for mode "placeholder"`,
+          `${bPath}.placeholder: required in Resolved Proxy Grant for mode "placeholder" (§4.4.2)`,
         );
       }
     } else if (typeof binding.placeholder !== "string") {
       reasons.push(`${bPath}.placeholder: must be a string`);
     } else if (
-      !isValidPlaceholderValue(binding.placeholder, cred.placeholder_prefix)
+      !isValidPlaceholderValue(binding.placeholder, expectedPrefix)
     ) {
       reasons.push(
-        `${bPath}.placeholder: must satisfy SCB placeholder-value grammar (§4.1, §5.1)`,
+        `${bPath}.placeholder: must satisfy SCB placeholder-value grammar with prefix "${expectedPrefix}" (§4.1, §4.2.2, §5.1)`,
       );
     } else if (seenPlaceholders.has(binding.placeholder)) {
       reasons.push(`${bPath}.placeholder: duplicate placeholder within grant`);
@@ -747,14 +793,25 @@ function validateBindings(
       continue;
     }
 
+    if (
+      mode === "placeholder" &&
+      typeof binding.placeholder === "string" &&
+      (binding.placeholder === secret.value ||
+        secret.value.includes(binding.placeholder))
+    ) {
+      reasons.push(
+        `${bPath}.placeholder: must be distinct from secret material (§3.2.1, §5.1)`,
+      );
+    }
+
     const hasHeaderPlacement =
       Array.isArray(cred.placements) &&
       cred.placements.some(
         (p) => isPlainObject(p) && isHeaderBasedPlacement(p as ScbPlacement),
       );
-    if (hasHeaderPlacement && HEADER_UNSAFE_RE.test(secret.value)) {
+    if (hasHeaderPlacement && HEADER_VALUE_UNSAFE_RE.test(secret.value)) {
       reasons.push(
-        `${bPath}.secret.value: must not contain CR, LF, or NUL bytes for header-based placements (§5.2, §6.1)`,
+        `${bPath}.secret.value: must be printable ASCII without control bytes for header-based placements (§5.2, §6.1)`,
       );
     }
   }
@@ -779,6 +836,9 @@ function findIntraGrantCollision(
   const seenEnv = new Set<string>();
   const seenFilePaths = new Set<string>();
   for (const cred of grant.profile.credentials) {
+    if (!Object.prototype.hasOwnProperty.call(grant.bindings, cred.id)) {
+      continue;
+    }
     if (cred.env) {
       for (const envName of cred.env) {
         if (seenEnv.has(envName)) {
@@ -809,7 +869,7 @@ export function validateScbGrant(
 ): ValidateGrantResult {
   const reasons: string[] = [];
   const allowNonExpiring = options.allowNonExpiring ?? false;
-  const requirePlaceholders = options.requirePlaceholders ?? false;
+  const requirePlaceholders = options.requirePlaceholders ?? true;
 
   if (!isPlainObject(input)) {
     return {

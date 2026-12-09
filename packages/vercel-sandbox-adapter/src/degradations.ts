@@ -1,15 +1,20 @@
-// Explicit SCB v0.1 conformance degradation catalog for NetworkPolicy lowering.
-// Kept separate from rule emission so a reviewer can inspect every degraded
-// conformance invariant (SCB-04..SCB-16) and its exact trigger condition in one place.
+// Explicit SCB v0.1 conformance degradation catalog for @vercel/sandbox@5.1.0
+// NetworkPolicy lowering, calibrated to live wire verification findings.
+//
+// Severity and confidentiality are kept distinct:
+//   - severity: "high" for real capability/confinement gaps (keep-alive expiry,
+//     revocation, rotation, path canonicalization, persistent/fork secret residency)
+//   - severity: "warning" for missing SCB error signals or wire-casing fidelity
+//     where secret confidentiality is preserved by construction
 
 import { asciiCompare, type NormalizedGrant } from "./normalize.ts";
-import type { LoweringConfig } from "./target.ts";
-import type { LoweredDegradation } from "./types.ts";
+import type { LoweredDegradation, LoweredDegradationCode } from "./types.ts";
 
 type DegradationBucket = {
   conformanceId: string;
-  code: string;
+  code: LoweredDegradationCode;
   severity: "warning" | "high";
+  confidentiality: "preserved" | "degraded";
   grantIds: Set<string>;
   message: string;
 };
@@ -18,8 +23,9 @@ function record(
   map: Map<string, DegradationBucket>,
   entry: {
     conformanceId: string;
-    code: string;
+    code: LoweredDegradationCode;
     severity: "warning" | "high";
+    confidentiality: "preserved" | "degraded";
     grantId: string;
     message: string;
   },
@@ -34,6 +40,7 @@ function record(
     conformanceId: entry.conformanceId,
     code: entry.code,
     severity: entry.severity,
+    confidentiality: entry.confidentiality,
     grantIds: new Set([entry.grantId]),
     message: entry.message,
   });
@@ -41,15 +48,12 @@ function record(
 
 /**
  * Computes the deterministic degradation report for a batch of lowered grants
- * under `config`, sorted by `(conformanceId, code)` with sorted `grantIds`.
+ * on `@vercel/sandbox@5.1.0`, sorted by `(conformanceId, code)` with sorted `grantIds`.
  */
 export function collectDegradations(
   grants: readonly NormalizedGrant[],
-  config: LoweringConfig,
 ): LoweredDegradation[] {
   const map = new Map<string, DegradationBucket>();
-  const partialMisbound =
-    config.emitMisboundDenyRules && config.capabilities.responseRules;
 
   for (const grant of grants) {
     const grantId = grant.grantId;
@@ -59,139 +63,125 @@ export function collectDegradations(
       conformanceId: "SCB-07",
       code: "sni_host_reconciliation_unverified",
       severity: "warning",
+      confidentiality: "degraded",
       grantId,
       message:
         "Declarative NetworkPolicy delegates TLS SNI vs. HTTP Host reconciliation (scb_authority_mismatch) to the host proxy.",
     });
+
     if (grant.expiresAt !== null) {
       record(map, {
         conformanceId: "SCB-08",
         code: "ttl_expiry_timer_based",
         severity: "high",
+        confidentiality: "degraded",
         grantId,
         message:
-          "TTL cutoff relies on host control-plane timers calling sandbox.update({ networkPolicy }); policy updates apply to new connections only and do not expire already-open keep-alive sockets.",
+          "TTL cutoff relies on control-plane reconciliation calling sandbox.update({ networkPolicy }); updates apply to new connections only and do not expire already-open HTTP/1.1 or HTTP/2 connections. Rely on upstream token TTL or sandbox.stop() for hard cutoff.",
       });
     }
+
     record(map, {
       conformanceId: "SCB-09",
       code: "revocation_policy_rewrite",
-      severity: "warning",
+      severity: "high",
+      confidentiality: "degraded",
       grantId,
       message:
-        "Grant revocation requires updating NetworkPolicy from the control plane; synchronous keep-alive teardown and long-lived tombstones are not guaranteed natively.",
+        "sandbox.update({ networkPolicy }) does not close or re-evaluate open HTTP/1.1 or HTTP/2 connections; revoking a compromised grant requires sandbox.stop() or revoking the token upstream.",
     });
+
     record(map, {
       conformanceId: "SCB-10",
       code: "rotation_policy_rewrite",
-      severity: "warning",
+      severity: "high",
+      confidentiality: "degraded",
       grantId,
       message:
-        "In-place secret rotation requires rewriting NetworkPolicy from the control plane rather than atomic per-grant proxy state swap.",
+        "In-place secret rotation via sandbox.update({ networkPolicy }) applies to new connections only; already-open HTTP/1.1 and HTTP/2 connections continue injecting the previous secret until closed.",
     });
 
-    // Placeholder-mode degradations (match-headers vs ambient).
+    if (!grant.expired) {
+      record(map, {
+        conformanceId: "SCB-7.4",
+        code: "persistent_fork_secret_residency",
+        severity: "high",
+        confidentiality: "degraded",
+        grantId,
+        message:
+          "Lowered secrets reside in Vercel-held persistent sandbox networkPolicy configuration and are copied by Sandbox.fork() unless overridden at fork creation; sandbox.update() also writes running-session and next-session config non-atomically.",
+      });
+    }
+
+    // Placeholder-mode (match-headers) degradations.
     if (grant.mode === "placeholder") {
-      if (grant.dispatch === "match-headers") {
+      const hasAuthorizationPlacement = grant.bindings.some((b) =>
+        b.slots.some((s) => s.placementKind === "authorization"),
+      );
+      if (hasAuthorizationPlacement) {
         record(map, {
-          conformanceId: "SCB-04",
-          code: partialMisbound
-            ? "cross_host_misbound_partial"
-            : "cross_host_misbound_unverified",
-          severity: partialMisbound ? "warning" : "high",
-          grantId,
-          message: partialMisbound
-            ? "Cross-host placeholder replay is blocked with 403 scb_placeholder_misbound on other bound hosts for known inspected headers, but unbound hosts are not enforced."
-            : "Cross-host placeholder replay to another inspected host is not rejected with 403 scb_placeholder_misbound (though the secret is not substituted).",
-        });
-        record(map, {
-          conformanceId: "SCB-05",
-          code: partialMisbound
-            ? "wrong_slot_misbound_partial"
-            : "wrong_slot_misbound_unverified",
-          severity: partialMisbound ? "warning" : "high",
-          grantId,
-          message: partialMisbound
-            ? "Wrong-slot placeholder replay is blocked with 403 scb_placeholder_misbound for known inspected headers on bound hosts, but undeclared headers and query slots are not enforced."
-            : "Placeholder presented in an undeclared slot on a bound host is not rejected with 403 scb_placeholder_misbound (though the secret is not substituted).",
-        });
-      } else {
-        record(map, {
-          conformanceId: "SCB-04",
-          code: "ambient_no_cross_host_check",
-          severity: "high",
+          conformanceId: "SCB-01",
+          code: "scheme_casing_normalized",
+          severity: "warning",
+          confidentiality: "preserved",
           grantId,
           message:
-            "Ambient lowering stamps headers unconditionally and does not reject cross-host placeholder replay with 403 scb_placeholder_misbound.",
-        });
-        record(map, {
-          conformanceId: "SCB-05",
-          code: "ambient_no_wrong_slot_check",
-          severity: "high",
-          grantId,
-          message:
-            "Ambient lowering stamps headers unconditionally and does not reject wrong-slot placeholder replay with 403 scb_placeholder_misbound.",
-        });
-        record(map, {
-          conformanceId: "SCB-14",
-          code: "ambient_no_multi_grant_dispatch",
-          severity: "high",
-          grantId,
-          message:
-            "Ambient lowering cannot dispatch multiple grants on overlapping (host, header slot).",
-        });
-        record(map, {
-          conformanceId: "SCB-15",
-          code: "ambient_stamps_unauthenticated",
-          severity: "high",
-          grantId,
-          message:
-            "Ambient lowering attaches credentials to all matching requests on the host, including unauthenticated requests without a placeholder.",
+            "Static transform.headers matches scheme case-insensitively but normalizes outbound Authorization scheme casing (e.g. lowercase bearer becomes Bearer) rather than echoing client casing.",
         });
       }
+
+      record(map, {
+        conformanceId: "SCB-04",
+        code: "cross_host_misbound_no_403",
+        severity: "warning",
+        confidentiality: "preserved",
+        grantId,
+        message:
+          "Secret confinement is preserved by construction (cross-host placeholder replay never triggers substitution), but 403 scb_placeholder_misbound is not emitted; route through a forwardURL polyfill or native scb.core for loud 403 rejection.",
+      });
+
+      record(map, {
+        conformanceId: "SCB-05",
+        code: "wrong_slot_misbound_no_403",
+        severity: "warning",
+        confidentiality: "preserved",
+        grantId,
+        message:
+          "Secret confinement is preserved by construction (wrong-slot placeholder replay never triggers substitution), but 403 scb_placeholder_misbound is not emitted; route through a forwardURL polyfill or native scb.core for loud 403 rejection.",
+      });
 
       record(map, {
         conformanceId: "SCB-06",
         code: "plaintext_http_unverified",
-        severity: "high",
+        severity: "warning",
+        confidentiality: "preserved",
         grantId,
         message:
-          "Declarative NetworkPolicy does not enforce 403 scb_plaintext_refused on plaintext HTTP requests carrying a placeholder.",
+          "Declarative NetworkPolicy does not emit 403 scb_plaintext_refused on plaintext HTTP requests carrying a placeholder (placeholders hold no secret bytes and never substitute on port 80).",
       });
+
       record(map, {
         conformanceId: "SCB-12",
-        code: "duplicate_slot_unverified",
-        severity: "high",
+        code: "duplicate_slot_no_400",
+        severity: "warning",
+        confidentiality: "preserved",
         grantId,
         message:
-          "Declarative NetworkPolicy cannot guarantee 400 scb_duplicate_slot rejection on duplicate authentication headers.",
+          "Declarative NetworkPolicy does not emit 400 scb_duplicate_slot on duplicate authentication headers; the v5 proxy replaces all occurrences atomically via Header.Set.",
       });
     }
 
-    // Per-endpoint L7 rule degradations.
+    // Per-endpoint L7 allow-rule path canonicalization degradation.
     for (const endpoint of grant.endpoints) {
-      if (endpoint.hasRules) {
+      if (endpoint.allowRules.length > 0) {
         record(map, {
           conformanceId: "SCB-16",
           code: "raw_path_no_canonicalization",
           severity: "high",
+          confidentiality: "degraded",
           grantId,
           message:
-            "NetworkPolicy path matchers do not perform full SCB §6.3 canonicalization (%2e%2e decoding and 400 scb_malformed_path rejection on %2f or backslashes).",
-        });
-      }
-      if (
-        grant.dispatch === "match-headers" &&
-        !config.capabilities.responseRules &&
-        endpoint.allowRules.length > 0
-      ) {
-        record(map, {
-          conformanceId: "SCB-15",
-          code: "allow_only_no_403_catchall",
-          severity: "warning",
-          grantId,
-          message:
-            "Target vercel-sandbox-v2 lacks response rules; placeholder-bearing requests outside allow rules skip substitution rather than returning 403 scb_endpoint_denied.",
+            "Path globs on @vercel/sandbox@5.1.0 are advisory against adversarial guest code: double slashes (//), %2e%2e, %2f, and backslashes bypass path matchers. Only host and HTTP method are hard boundaries on NetworkPolicy.",
         });
       }
     }
@@ -206,6 +196,7 @@ export function collectDegradations(
       conformanceId: item.conformanceId,
       code: item.code,
       severity: item.severity,
+      confidentiality: item.confidentiality,
       grantIds: [...item.grantIds].sort(asciiCompare),
       message: item.message,
     }));

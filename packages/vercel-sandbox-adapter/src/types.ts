@@ -31,9 +31,21 @@ export type NetworkPolicyResponse = {
 export type NetworkPolicyRule = {
   match?: NetworkPolicyMatch;
 } & (
-  | { transform: NetworkTransformer[] }
-  | { forwardURL: string }
-  | { response: NetworkPolicyResponse }
+  | {
+      transform: NetworkTransformer[];
+      forwardURL?: never;
+      response?: never;
+    }
+  | {
+      forwardURL: string;
+      transform?: never;
+      response?: never;
+    }
+  | {
+      response: NetworkPolicyResponse;
+      transform?: never;
+      forwardURL?: never;
+    }
 );
 
 export type NetworkPolicyObject = {
@@ -120,6 +132,10 @@ export type ScbPlacement =
   | ScbPathTemplatePlacement
   | ScbAwsSigv4Placement;
 
+export type ScbHeaderLikePlacement =
+  | ScbAuthorizationPlacement
+  | ScbHeaderPlacement;
+
 export type ScbCredentialDeclaration = {
   id: string;
   env?: string[];
@@ -187,10 +203,11 @@ export type ScbGrant = {
   [extension: `x-${string}`]: unknown;
 };
 
-// Validation and lowering types.
+// Validation and lowering types (targets @vercel/sandbox@5.1.0 exclusively).
 
 export type ValidateGrantOptions = {
   allowNonExpiring?: boolean;
+  /** Defaults to `true` per SCB §4.4.2 (Resolved Proxy Grant). Pass `false` for pre-minted grants. */
   requirePlaceholders?: boolean;
 };
 
@@ -208,30 +225,28 @@ export type ValidateGrantFailure = {
 
 export type ValidateGrantResult = ValidateGrantSuccess | ValidateGrantFailure;
 
-export type LowerTarget =
-  | "vercel-sandbox-v5"
-  | "vercel-sandbox-v2"
-  | "transform-only";
+export type PlaceholderStrategy = "fail-closed" | "match-headers";
 
-export type PlaceholderStrategy =
-  | "fail-closed"
-  | "match-headers"
-  | "ambient";
-
-export type MintPlaceholderContext = {
+/**
+ * Secret-free tombstone for emitting `403 scb_grant_expired` or
+ * `403 scb_grant_revoked` rules on new connections after the host control
+ * plane has zeroized the original secret (§7.3).
+ */
+export type LowerTombstone = {
   grantId: string;
-  credentialId: string;
+  hosts: string[];
+  placeholder: string;
+  placements: ScbHeaderLikePlacement[];
+  reason: "expired" | "revoked";
 };
 
 export type LowerOptions = {
-  target?: LowerTarget;
   placeholderStrategy?: PlaceholderStrategy;
   basePolicy?: NetworkPolicy;
   widenOuterPolicy?: boolean;
   allowNonExpiring?: boolean;
   nowMs?: number;
-  mintPlaceholder?: (prefix: string, context: MintPlaceholderContext) => string;
-  emitMisboundDenyRules?: boolean;
+  tombstones?: readonly LowerTombstone[];
 };
 
 export type LoweredGuestFile = {
@@ -242,18 +257,24 @@ export type LoweredGuestFile = {
   credentialId: string;
 };
 
-export type LoweredGrantTimer = {
-  grantId: string;
-  expiresAt: string;
-  expiresAtMs: number;
-  ttlMs: number;
-  expired: boolean;
-};
+export type LoweredDegradationCode =
+  | "scheme_casing_normalized"
+  | "cross_host_misbound_no_403"
+  | "wrong_slot_misbound_no_403"
+  | "plaintext_http_unverified"
+  | "sni_host_reconciliation_unverified"
+  | "ttl_expiry_timer_based"
+  | "revocation_policy_rewrite"
+  | "rotation_policy_rewrite"
+  | "duplicate_slot_no_400"
+  | "raw_path_no_canonicalization"
+  | "persistent_fork_secret_residency";
 
 export type LoweredDegradation = {
   conformanceId: string;
-  code: string;
+  code: LoweredDegradationCode;
   severity: "warning" | "high";
+  confidentiality: "preserved" | "degraded";
   grantIds: string[];
   message: string;
 };
@@ -264,25 +285,26 @@ export type LoweredGrantSummary = {
   mode: ScbGrantMode;
   hosts: string[];
   expiresAt: string | null;
+  expiresAtMs: number | null;
+  ttlMs: number | null;
   expired: boolean;
 };
 
 export type LowerSuccess = {
   ok: true;
-  target: LowerTarget;
   placeholderStrategy: PlaceholderStrategy;
   networkPolicy: NetworkPolicy;
   guestEnv: Record<string, string>;
   guestFiles: LoweredGuestFile[];
-  timers: LoweredGrantTimer[];
+  /** Earliest future grant expiry (ms since epoch) as a control-plane reconciliation hint, or null. */
+  nextExpiryMs: number | null;
   degradations: LoweredDegradation[];
   grants: LoweredGrantSummary[];
 };
 
 export type LowerFailure = {
   ok: false;
-  target: LowerTarget;
-  placeholderStrategy: PlaceholderStrategy;
+  placeholderStrategy: PlaceholderStrategy | string;
   error: ScbAdmissionErrorCode;
   missing_capabilities: ScbCapability[];
   reasons: string[];

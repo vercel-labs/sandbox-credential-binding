@@ -1,54 +1,34 @@
-// Target capability matrix, header placement descriptors, and pre-lowering
-// supportability checks for Vercel Sandbox NetworkPolicy tiers.
+// Target header placement descriptors and pre-lowering supportability checks
+// for @vercel/sandbox@5.1.0 NetworkPolicy.
 
 import { escapeRe2 } from "./glob.ts";
 import type {
-  LowerTarget,
   NetworkPolicyKeyValueMatcher,
   PlaceholderStrategy,
-  ScbAuthorizationPlacement,
   ScbCapability,
   ScbGrant,
-  ScbHeaderPlacement,
+  ScbHeaderLikePlacement,
   ScbHttpRule,
 } from "./types.ts";
 import { sortCapabilities } from "./validate.ts";
 
-export type TargetCapabilities = {
-  readonly matchHeaders: boolean;
-  readonly responseRules: boolean;
-};
-
-export const TARGET_CAPABILITIES: Record<LowerTarget, TargetCapabilities> = {
-  "vercel-sandbox-v5": { matchHeaders: true, responseRules: true },
-  "vercel-sandbox-v2": { matchHeaders: true, responseRules: false },
-  "transform-only": { matchHeaders: false, responseRules: false },
-};
-
 export type LoweringConfig = {
-  readonly target: LowerTarget;
-  readonly capabilities: TargetCapabilities;
   readonly placeholderStrategy: PlaceholderStrategy;
-  readonly emitMisboundDenyRules: boolean;
 };
-
-export type DispatchKind = "match-headers" | "unconditional";
-
-export function isUnconditionalDispatch(
-  mode: "placeholder" | "inject",
-  placeholderStrategy: PlaceholderStrategy,
-): boolean {
-  return mode === "inject" || placeholderStrategy === "ambient";
-}
-
-export type HeaderPlacement = ScbAuthorizationPlacement | ScbHeaderPlacement;
 
 export type HeaderSlotDescriptor = {
   readonly canonicalName: string;
   readonly wireName: string;
+  readonly placementKind: ScbHeaderLikePlacement["kind"];
   formatSecret(secretValue: string): string;
   buildMatcher(placeholder: string): NetworkPolicyKeyValueMatcher;
 };
+
+export function isValidPlaceholderStrategy(
+  value: unknown,
+): value is PlaceholderStrategy {
+  return value === "fail-closed" || value === "match-headers";
+}
 
 function formatAuthorizationScheme(scheme: string): string {
   return scheme.toLowerCase() === "bearer" ? "Bearer" : scheme;
@@ -56,10 +36,11 @@ function formatAuthorizationScheme(scheme: string): string {
 
 /**
  * Single owner of header-slot canonicalization, wire formatting, and RE2
- * matcher generation for the two placements expressible in `NetworkPolicy`.
+ * matcher generation for the two placements expressible in `@vercel/sandbox@5.1.0`
+ * `NetworkPolicy`.
  */
 export function describeHeaderPlacement(
-  placement: HeaderPlacement,
+  placement: ScbHeaderLikePlacement,
 ): HeaderSlotDescriptor {
   if (placement.kind === "authorization") {
     const scheme = placement.scheme;
@@ -67,6 +48,7 @@ export function describeHeaderPlacement(
     return {
       canonicalName: "authorization",
       wireName: "Authorization",
+      placementKind: "authorization",
       formatSecret: (secretValue) => `${wireScheme} ${secretValue}`,
       buildMatcher: (placeholder) => ({
         key: { regex: "^(?i:authorization)$" },
@@ -82,6 +64,7 @@ export function describeHeaderPlacement(
   return {
     canonicalName: name.toLowerCase(),
     wireName: name,
+    placementKind: "header",
     formatSecret: (secretValue) => `${prefix}${secretValue}`,
     buildMatcher: (placeholder) => ({
       key: { regex: `^(?i:${escapeRe2(name)})$` },
@@ -114,9 +97,15 @@ export type SupportabilityResult =
   | { ok: false; missingCapabilities: ScbCapability[]; reasons: string[] };
 
 /**
- * Verifies that every grant in the batch can be lowered on `config.target`
- * under `config.placeholderStrategy`. Always fails closed for placements,
- * non-443 ports, and deny rules that the target cannot express safely.
+ * Verifies that every grant in the batch can be lowered onto
+ * `@vercel/sandbox@5.1.0` under `config.placeholderStrategy`.
+ *
+ * Always fails closed on:
+ * - `mode: "placeholder"` under `placeholderStrategy: "fail-closed"` (default)
+ * - `deny` rules in every mode/strategy (v5 proxy does not block `//`, `%2e%2e`,
+ *   `%2f`, or `\` path-traversal bypasses; route exclusions to a `forwardURL`
+ *   polyfill or native `scb.core`)
+ * - Basic auth, `query`, `path_template`, `aws_sigv4` placements, and non-443 ports
  */
 export function checkGrantSupportability(
   grants: readonly ScbGrant[],
@@ -128,21 +117,11 @@ export function checkGrantSupportability(
   for (const grant of grants) {
     const mode = grant.mode ?? "placeholder";
 
-    if (mode === "placeholder") {
-      if (config.placeholderStrategy === "fail-closed") {
-        missing.add("scb.core");
-        reasons.push(
-          `grant "${grant.grant_id}" uses mode "placeholder", which fails closed under placeholderStrategy "fail-closed" (requires native scb.core)`,
-        );
-      } else if (
-        config.placeholderStrategy === "match-headers" &&
-        !config.capabilities.matchHeaders
-      ) {
-        missing.add("scb.core");
-        reasons.push(
-          `grant "${grant.grant_id}": target "${config.target}" lacks match.headers required for placeholderStrategy "match-headers"`,
-        );
-      }
+    if (mode === "placeholder" && config.placeholderStrategy === "fail-closed") {
+      missing.add("scb.core");
+      reasons.push(
+        `grant "${grant.grant_id}" uses mode "placeholder", which fails closed under placeholderStrategy "fail-closed" (requires native scb.core or explicit placeholderStrategy: "match-headers")`,
+      );
     }
 
     for (const endpoint of grant.profile.endpoints) {
@@ -156,24 +135,16 @@ export function checkGrantSupportability(
 
       const { denyRules } = splitEndpointRules(endpoint.rules);
       if (denyRules.length > 0) {
-        if (!config.capabilities.responseRules) {
-          missing.add("scb.l7_rules");
-          reasons.push(
-            `grant "${grant.grant_id}" endpoint "${endpoint.host}" declares deny rules, which target "${config.target}" cannot lower without response rules`,
-          );
-        } else if (isUnconditionalDispatch(mode, config.placeholderStrategy)) {
-          missing.add("scb.l7_rules");
-          reasons.push(
-            `grant "${grant.grant_id}" endpoint "${endpoint.host}" declares deny rules without placeholder header matching; emitting 403 without a placeholder selector would break unauthenticated traffic (SCB-15)`,
-          );
-        }
+        missing.add("scb.l7_rules");
+        reasons.push(
+          `grant "${grant.grant_id}" endpoint "${endpoint.host}" declares deny rules, which cannot be enforced reliably on @vercel/sandbox@5.1.0 NetworkPolicy (double-slash and percent-encoded path traversals bypass path globs); route exclusions to a forwardURL proxy or native scb.core`,
+        );
       }
     }
 
+    // Check every declared credential's placements (aligned with Spec §6.1 Step 2
+    // and computeRequiredCapabilities).
     for (const cred of grant.profile.credentials) {
-      if (!Object.prototype.hasOwnProperty.call(grant.bindings, cred.id)) {
-        continue;
-      }
       for (const placement of cred.placements) {
         switch (placement.kind) {
           case "authorization_basic_password":

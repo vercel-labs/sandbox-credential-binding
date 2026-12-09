@@ -329,11 +329,11 @@ const HomePage = async () => {
             </h2>
           </div>
           <p className="text-sm leading-6 text-gray-900">
-            A microVM or container keeps untrusted code off the host OS, but coding agents and build
-            tools still need API tokens. Once you put a real token into{" "}
+            A microVM or container keeps code off the host OS, but autonomous agents and build tools
+            still need API tokens. Once you put a real token into{" "}
             <code className="font-mono">env</code> or <code className="font-mono">~/.npmrc</code>,
-            anything running in the sandbox can read it, print it into logs, freeze it into a
-            snapshot, or send it somewhere else.
+            anything in the sandbox can make irreversible writes, print the token into logs, freeze
+            it into a snapshot, or send it somewhere else.
           </p>
         </div>
 

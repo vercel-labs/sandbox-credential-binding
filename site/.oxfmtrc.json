@@ -1,0 +1,13 @@
+{
+  "$schema": "./node_modules/oxfmt/configuration_schema.json",
+  "sortPackageJson": false,
+  "ignorePatterns": [
+    ".next/**",
+    ".source/**",
+    ".vercel/**",
+    "coverage/**",
+    "dist/**",
+    "out/**",
+    "next-env.d.ts"
+  ]
+}

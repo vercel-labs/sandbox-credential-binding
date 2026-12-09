@@ -1,0 +1,161 @@
+---
+title: Conformance
+description: The 21 executable conformance vectors (SCB-01 through SCB-21), fixture schema, and how implementations verify compliance.
+---
+
+SCB ships an executable, language-neutral conformance suite (`conformance/v0.1/SCB-01.json` through `SCB-21.json`). Any egress proxy—in Rust, Go, TypeScript, Envoy, or a hosted edge runtime—can run these fixtures against a local mock upstream and verify both client-visible and upstream-visible behavior.
+
+- A proxy claiming conformance to **`scb.core`** MUST pass **`SCB-01` through `SCB-14`**.
+- A proxy advertising any optional capability MUST pass every vector tagged with that capability, and MUST fail closed with `scb_unsupported` for capabilities it does not advertise.
+
+> **v0.1 fixture scope:** `SCB-01` through `SCB-19` test full end-to-end wire behavior. In the current `v0.1` fixture pack, `SCB-20.json` (`scb.path_template`) and `SCB-21.json` (`scb.aws_sigv4`) are fail-closed admission stubs asserting `scb_unsupported` with `missing_capabilities`; positive-path fixtures will accompany their first reference implementations. `SCB-13.json` probes `path_template` as an unadvertised capability; if your proxy implements `scb.path_template`, swap in a capability you do not implement for that step.
+
+## Normative test matrix
+
+Filter by capability and expand any vector in the `v0.1` suite to inspect its `required_capabilities`, verification rule, and spec reference:
+
+<ConformanceExplorer />
+
+## Vector anatomy
+
+Each JSON file in `conformance/v0.1/` is self-contained and uses the following top-level and step schema:
+
+- **Top-level fields:**
+  - `id`, `name`, `required_capabilities`: Vector metadata and capabilities required for the positive path.
+  - `policy_mode` / `allowed_hosts` _(optional, e.g. `SCB-15`)_: Configures the mock outer network policy to verify orthogonality.
+  - `grants`: Initial Resolved Proxy Grants admitted before step 1, using `expires_at_offset_sec` relative to the harness's deterministic clock so vectors stay evergreen.
+  - `expect_admission_error` _(optional, e.g. `SCB-13`, `SCB-20`, `SCB-21`)_: Expected `code` (and optional `missing_capabilities`) asserted when initial grant admission must fail closed.
+- **`steps` array actions:**
+  - `request`: Sends an HTTP or HTTPS request with `scheme`, `host`, `method`, `target`, optional `sni` (required for `https`, omitted for plaintext steps like `SCB-06`), `headers` (or `multi_headers` entries with `name` and `value` for duplicate headers in `SCB-12`), optional `body`, and optional `conn_id` + `keep_alive` (for reused sockets in `SCB-08`–`SCB-10`). Assertions live under `expect` (`client_status`, `error_code`—verified against the JSON response body `{"error": "<code>"}` per spec §8.1—`upstream_received`, `upstream_headers`, `upstream_target`, `upstream_body`) or as a step-level `expect_connection_closed` boolean (`SCB-09`).
+  - `advance_clock`: Moves the injectable clock forward by `advance_sec` seconds (`SCB-08`, `SCB-10`).
+  - `set_grants`: Replaces or rotates active grants, with optional step-level `expect_admission_error` (`SCB-10`, `SCB-13`, `SCB-17`).
+  - `revoke_grant`: Explicitly revokes a `grant_id` (`SCB-09`).
+
+### Positive example (`SCB-01`)
+
+`SCB-01.json` verifies positive Bearer substitution while preserving client scheme casing (`bearer` and `Bearer`):
+
+```json
+{
+  "id": "SCB-01",
+  "name": "authorization bearer substitution preserves scheme casing",
+  "required_capabilities": ["scb.core"],
+  "grants": [
+    {
+      "spec_version": "0.1",
+      "grant_id": "gr-bearer",
+      "expires_at_offset_sec": 300,
+      "mode": "placeholder",
+      "profile": {
+        "spec_version": "0.1",
+        "id": "api-bearer",
+        "credentials": [
+          {
+            "id": "token",
+            "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+          }
+        ],
+        "endpoints": [{ "host": "api.example.test", "port": 443 }]
+      },
+      "bindings": {
+        "token": {
+          "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          "secret": { "kind": "inline", "value": "real-bearer-secret-01" }
+        }
+      }
+    }
+  ],
+  "steps": [
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/items",
+      "headers": {
+        "Authorization": "bearer scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "bearer real-bearer-secret-01"
+        }
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/items",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "expect": {
+        "client_status": 200,
+        "upstream_received": true,
+        "upstream_headers": {
+          "Authorization": "Bearer real-bearer-secret-01"
+        }
+      }
+    }
+  ]
+}
+```
+
+### Confused-deputy probe (`SCB-04`)
+
+`SCB-04.json` binds `gr-host-a` to `api.example.test` and `gr-host-b` to `other.example.test`, then replays Host A's placeholder against Host B and asserts that **no request reaches the upstream**:
+
+```json
+{
+  "action": "request",
+  "scheme": "https",
+  "sni": "other.example.test",
+  "host": "other.example.test",
+  "method": "GET",
+  "target": "/steal",
+  "headers": {
+    "Authorization": "Bearer scb_ph_v1_cccccccccccccccccccccc"
+  },
+  "expect": {
+    "client_status": 403,
+    "error_code": "scb_placeholder_misbound",
+    "upstream_received": false
+  }
+}
+```
+
+## Running the suite
+
+### Rust reference harness
+
+In `vercel-labs/local-sandbox`, the `local-sandbox-scb` harness runs all 21 JSON vectors (`SCB-01`–`SCB-19` verified end-to-end; `SCB-20`–`SCB-21` verified to fail closed with `scb_unsupported`):
+
+```sh
+cargo test -p local-sandbox-scb --test conformance
+```
+
+### Custom proxy harness
+
+Any language can run `conformance/v0.1/*.json` with five test-only primitives:
+
+1. **Mock HTTPS upstream:** A local TLS server that records every forwarded method, request target, header list, and body, and returns `200 OK`.
+2. **Controllable clock:** Inject a fake clock into the proxy so `expires_at_offset_sec` and `advance_clock` (`advance_sec`) run instantaneously without wall-clock sleeps.
+3. **Grant control hook:** Admit/replace grants (`set_grants`) returning structured admission errors (`code`, `missing_capabilities`), plus synchronous `revoke_grant`.
+4. **Configurable outer network policy:** Support fixture-level `policy_mode` and `allowed_hosts` so `SCB-15` can verify unauthenticated passthrough orthogonality.
+5. **Raw TLS SNI + HTTP/1.1 client:** Send explicit SNI distinct from the `Host` header (`SCB-07`), raw duplicate headers via `multi_headers` (`SCB-12`), raw unnormalized paths (`SCB-16`), and reused keep-alive sockets keyed by `conn_id` (`SCB-08`–`SCB-10`).
+
+## Assessing existing proxies
+
+Existing sandbox proxies can adopt SCB incrementally, starting with `scb.core`, without a full rewrite:
+
+| Implementation                                                  | Target Capabilities                                                                                 | Alignment Notes                                                                                                                                  |
+| --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **`local-sandbox`** (`local-sandbox-scb` + `local-sandbox-net`) | `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, `scb.query`                         | Pure-Rust reference implementation passing `SCB-01`–`SCB-19` and returning `scb_unsupported` for `SCB-20`–`SCB-21`.                              |
+| **OpenShell Supervisor Proxy**                                  | `scb.core`, `scb.l7_rules`, `scb.basic_username`, `scb.query`, `scb.path_template`, `scb.aws_sigv4` | Already implements selective TLS, Basic/query/path/SigV4, and L7 rules; verify `SCB-11` (disable default body guard) and `SCB-15` orthogonality. |
+| **Docker Sandboxes (`sbx`)**                                    | `scb.core`                                                                                          | Already implements host-resolved secret refs and header substitution; verify `SCB-02` and `SCB-04`–`SCB-12`.                                     |
+| **Edge / Worker Egress Proxies**                                | `scb.core`, `scb.inject`                                                                            | Lightweight proxies can implement only `scb.core` (+ `scb.inject`) and fail closed with `scb_unsupported` on unsupported profiles.               |

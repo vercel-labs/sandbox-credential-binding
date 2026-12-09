@@ -1,0 +1,16 @@
+{
+  "title": "SCB v0.1",
+  "description": "Sandbox Credential Binding specification and conformance suite",
+  "root": true,
+  "pages": [
+    "index",
+    "standards",
+    "architecture",
+    "---Guide---",
+    "profiles-and-grants",
+    "adoption",
+    "conformance",
+    "---Specification---",
+    "spec-v0.1"
+  ]
+}

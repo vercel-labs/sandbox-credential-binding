@@ -1,0 +1,51 @@
+---
+title: Overview
+description: Why Sandbox Credential Binding exists, what it specifies, and what it leaves out.
+---
+
+MicroVMs, containers, and hosted sandboxes keep untrusted code off the host OS, but the agents, build pipelines, and CLIs running inside them still need access to GitHub, package registries, model gateways, and internal APIs.
+
+Putting real API keys or OAuth tokens into environment variables (`GITHUB_TOKEN`, `OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`) undermines that isolation as soon as untrusted code, prompt injection, or a compromised dependency runs. Any process in the guest can read `/proc/self/environ`, print the token into logs, freeze it into a VM snapshot, or send it somewhere else for replay.
+
+<ProblemDiagram />
+
+## Why a shared contract
+
+Several sandbox runtimes and secret managers have ended up building the same pattern:
+
+1. Keep real credentials outside the sandbox.
+2. Put an opaque, per-sandbox placeholder in standard env vars or templated config files so tools like `git`, `gh`, `curl`, and `npm` keep working without changes.
+3. Terminate HTTPS for bound hosts at an external egress proxy—using an ephemeral per-sandbox CA trusted inside the guest—so the proxy can check each request and swap in the real secret before forwarding it upstream.
+
+The idea is simple, but the wire details are easy to get wrong in subtle, incompatible ways: decoding HTTP Basic auth when upstream tokens contain `:`, normalizing RFC 3986 paths (`%2e%2e`, `%2f`, backslashes), rejecting a placeholder replayed to another bound host, cutting off expired grants on open keep-alive or HTTP/2 connections, rotating short-lived OAuth tokens without restarting guest processes, and leaving LLM request bodies alone.
+
+**Sandbox Credential Binding (SCB)** defines the small contract needed so profiles, runtimes, secret stores, and proxies agree on those rules and can verify them against a shared conformance suite.
+
+## Position in the stack
+
+<StackCutaway />
+
+## Documentation
+
+<Cards>
+  <Card title="Existing Standards" href="/docs/standards">
+    How SCB builds on RFC 9110, RFC 3986, RFC 6750, RFC 7617, OAuth 2.0, and SPIFFE/WIMSE, and what
+    it leaves out of scope.
+  </Card>
+  <Card title="Architecture" href="/docs/architecture">
+    Trust boundaries, selective TLS, guest CA isolation, grant lifecycles, and VM snapshot safety.
+  </Card>
+  <Card title="Profiles & Grants" href="/docs/profiles-and-grants">
+    Placement quick-reference, Authoring vs. Resolved Grants, L7 allow/deny rules, and live OAuth
+    rotation.
+  </Card>
+  <Card title="Runtime Adoption" href="/docs/adoption">
+    One credential model across local microVMs, HTTP CONNECT containers, and cloud sandboxes.
+  </Card>
+  <Card title="Conformance" href="/docs/conformance">
+    Interactive explorer for `SCB-01`–`SCB-21`, fixture schema, and the proxy harness contract.
+  </Card>
+  <Card title="Specification v0.1" href="/docs/spec-v0.1">
+    Normative grammar, data model, egress-proxy processing algorithm, and error codes.
+  </Card>
+</Cards>

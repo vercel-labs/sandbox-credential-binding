@@ -1,0 +1,89 @@
+---
+title: Runtime Adoption
+description: Using one SCB profile and grant model across local microVMs, containers, and hosted cloud sandboxes.
+---
+
+A single platform often runs local microVMs on developer laptops, containers in CI, and hosted sandboxes in the cloud. SCB lets the control plane describe credentials once—using zero-secret Profiles and Authoring Grants—and deliver them across all three environments, including cloud proxies migrating from ambient header transforms.
+
+> **Control-plane transport & capability discovery:** SCB v0.1 leaves the grant-delivery RPC (REST, gRPC, Unix domain socket, or CLI file) out of scope (spec §1.1). Capability advertisement rides that same control-plane transport, while the in-band fallback is fail-closed admission with `scb_unsupported` and `missing_capabilities` ([`SCB-13`](/docs/conformance#SCB-13)).
+
+## Why placeholders instead of pure header injection?
+
+Many hosted egress proxies already support ambient header transforms (`scb.inject`), stamping a secret onto every request to a host. Placeholder mode (`scb.core`) adds four guarantees that ambient injection alone cannot express:
+
+1. **Multi-grant dispatch on one host ([`SCB-14`](/docs/conformance#SCB-14)).** Two tools in the same sandbox can hold distinct grants for `api.github.com` (for example, read-only repo access vs. issue triage) without colliding on a single host-wide header.
+2. **Git Basic auth with preserved usernames ([`SCB-02`](/docs/conformance#SCB-02)).** Rewriting `Authorization` unconditionally clobbers guest-supplied `user:pass` Basic credentials; placeholder mode decodes Base64 on the first `:` and replaces only the declared slot.
+3. **Explicit confused-deputy confinement ([`SCB-04`](/docs/conformance#SCB-04), [`SCB-05`](/docs/conformance#SCB-05)).** Replaying a placeholder to another inspected host or unauthorized header fails closed with `403 scb_placeholder_misbound`.
+4. **Unauthenticated requests stay unauthenticated ([`SCB-15`](/docs/conformance#SCB-15)).** A guest request that does not present a placeholder is not stamped with ambient credentials just because it dialed the same host.
+
+## Three runtime topologies
+
+<RuntimeTopologiesDiagram />
+
+### 1. Local microVMs
+
+When the host runtime already owns the guest's L3/L4 network interface (such as a `Virtualization.framework` or Firecracker microVM attached to a userspace TCP/IP stack), it embeds the SCB proxy inside the host network stack and accepts **Resolved Proxy Grants** over its local control API. Traffic is intercepted at the gateway without requiring guest tools to honor `HTTPS_PROXY`, so Go and Rust binaries that ignore proxy env vars still route through the proxy (provided they trust the sandbox's ephemeral CA—binaries compiled with embedded `webpki-roots` rather than OS roots will not trust an injected system CA).
+
+For pause/resume and VM forks, restored sandboxes start with an empty `active_grants` set; see [VM snapshots & forks](/docs/architecture#vm-snapshots--forks) for the authorized-resume flow (spec §7.4).
+
+### 2. Containers via CONNECT
+
+When the workload runs inside a container, Linux namespace, or remote worker where modifying the L3/L4 network stack isn't practical, run a conformant **standalone HTTP `CONNECT` proxy** on the trusted side of the boundary.
+
+Using the reference `local-sandbox-scb` binary (from the companion `local-sandbox` reference implementation):
+
+```sh
+local-sandbox-scb serve \
+  --listen 127.0.0.1:8080 \
+  --grants ./grants.json \
+  --ca-out ./proxy-ca.pem
+```
+
+`./grants.json` accepts either a single SCB v0.1 Authoring/Resolved Grant object or a JSON array of grants (with inline `profile` objects; `env://` and `op://` secret references are resolved on startup). The CLI writes the ephemeral proxy CA certificate to `proxy-ca.pem` and prints a secret-free JSON startup diagnostic containing the guest placeholder environment variables (`env`) and grant summaries. For dynamic live rotation ([`SCB-10`](/docs/conformance#SCB-10)) or revocation ([`SCB-09`](/docs/conformance#SCB-09)), embed the `ScbProxy` library or daemon API rather than static CLI flags.
+
+Point the container or worker at the proxy and trust the ephemeral CA **inside the sandbox only** (never install it into the host OS trust store, spec §9.5). Binding `127.0.0.1:8080` assumes host networking or a sidecar sharing the container's network namespace; across isolated container networks, bind the host bridge address or Unix socket forwarder instead:
+
+```sh
+HTTPS_PROXY=http://127.0.0.1:8080 \
+HTTP_PROXY=http://127.0.0.1:8080 \
+SSL_CERT_FILE=/path/to/proxy-ca.pem \
+NODE_EXTRA_CA_CERTS=/path/to/proxy-ca.pem \
+REQUESTS_CA_BUNDLE=/path/to/proxy-ca.pem \
+GIT_SSL_CAINFO=/path/to/proxy-ca.pem
+```
+
+Enforce at the container or network layer that direct outbound port 80/443 egress bypass is blocked so [`SCB-06`](/docs/conformance#SCB-06) plaintext refusal applies to all traffic; unbound HTTPS hosts tunnel through without TLS termination.
+
+### 3. Hosted cloud sandboxes & programmable proxies
+
+Hosted sandboxes and programmable egress proxies—such as [Vercel Sandbox's firewall](https://vercel.com/docs/vercel-sandbox/concepts/firewall) (`networkPolicy.allow` entries combining `match` and `transform.headers`), Envoy `ext_authz` filters, or custom `mitmproxy` addons—already terminate egress traffic outside the guest. In SCB terms, declarative header-transform firewalls implement the equivalent of **`scb.inject` + L7 path/method matching**.
+
+A control plane targeting _both_ native SCB runtimes (`local-sandbox-scb`) and header-transform proxies like Vercel Sandbox's `networkPolicy` does not need two separate credential models:
+
+| Grant requirement                                                                                                                   | Native SCB runtime (`scb.core`+)                                                                                                   | Header-transform proxy (e.g., Vercel Sandbox `networkPolicy`)                                                              |
+| ----------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Ambient host/path header stamping (`mode: "inject"`, `header` / `authorization`)                                                    | Admitted directly (`scb.inject`)                                                                                                   | Lowered directly to `allow[host]` `match` + `transform.headers`                                                            |
+| Placeholder-bound substitution (`mode: "placeholder"`)                                                                              | Admitted with full confused-deputy & slot enforcement ([`SCB-04`](/docs/conformance#SCB-04), [`SCB-05`](/docs/conformance#SCB-05)) | Lower only if host policy permits ambient injection (see caveats below), or fail closed (`scb_unsupported`)                |
+| Git over HTTPS (`authorization_basic_password`) or Stripe (`authorization_basic_username`)                                          | Admitted ([`SCB-02`](/docs/conformance#SCB-02), [`SCB-18`](/docs/conformance#SCB-18))                                              | Fail closed (`scb_unsupported`); static header transforms cannot preserve guest usernames                                  |
+| Explicit `deny` rules & RFC 3986 path canonicalization ([`SCB-15`](/docs/conformance#SCB-15), [`SCB-16`](/docs/conformance#SCB-16)) | Canonicalized path + `deny`-before-`allow`                                                                                         | First-match-wins proxies can lower `deny` to leading `403` response rules, but raw-path matchers do not guarantee `SCB-16` |
+| SNI vs. `Host` reconciliation & multi-grant dispatch ([`SCB-07`](/docs/conformance#SCB-07), [`SCB-14`](/docs/conformance#SCB-14))   | Enforced before grant lookup                                                                                                       | Fail closed (`scb_unsupported`) unless the proxy enforces SNI/`Host` equality and placeholder dispatch                     |
+| Live TTL expiry & in-place OAuth rotation ([`SCB-08`](/docs/conformance#SCB-08)–[`SCB-10`](/docs/conformance#SCB-10))               | Atomic per-grant refresh + per-request expiry                                                                                      | Requires control-plane timer rewriting full network policy (often non-atomic); no `SCB-08` mid-connection cutoff           |
+
+Lowering `mode: "placeholder"` onto a transform-only proxy (or wrapping an existing `mitmproxy` / Envoy proxy before adopting `scb.core`) comes with two caveats:
+
+1. **SDK env bootstrap and header overwrite.** Guest SDKs still expect their env var (such as `OPENAI_API_KEY`) to be non-empty before dialing, so the control plane sets a dummy placeholder in guest env and relies on `transform.headers` overwriting (not appending to) `Authorization`.
+2. **Degraded lifetime enforcement.** Because transform-only proxies do not check `expires_at` per request—and reloading static proxy addons can disrupt kept-alive tunnels—the control plane must remove expired rules on a timer and note that [`SCB-08`](/docs/conformance#SCB-08) / [`SCB-10`](/docs/conformance#SCB-10) mid-connection guarantees require native `scb.core`.
+
+Once a hosted cloud proxy adds `scb.core`, the orchestrator switches its adapter from lowering to native SCB grant admission without changing Credential Profiles or guest tools.
+
+## Composing with login & approvals
+
+SCB handles credential substitution and HTTP scoping on outbound requests from a sandbox. Most agent platforms combine it with two other host-side layers:
+
+| Layer                                  | Responsibility                                                                                                                             | Examples                                                                                                                |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| **Upstream identity & login UX**       | Authenticate the human or workload to an identity provider and refresh short-lived tokens on the host.                                     | OAuth 2.0 Device Flow (RFC 8628), RFC 6749 §6 refresh, OIDC project tokens, desktop browser sign-in, 1Password / Vault. |
+| **Human-in-the-loop mutation brokers** | Gate high-impact actions that require explicit human review before execution, regardless of token validity.                                | Host-side GitHub PR/push approval brokers, production deployment approval queues.                                       |
+| **Sandbox Credential Binding (SCB)**   | Authorize and substitute credentials on direct HTTPS requests made by code inside the sandbox, with hard host/slot/method/path/TTL bounds. | Inference gateways, read-only repo/API queries, package registries, scoped third-party SaaS APIs.                       |
+
+Separating these three layers lets a platform preserve human approval workflows for mutating actions (like opening PRs or pushing branches) while using SCB for direct HTTP API calls the sandboxed agent makes autonomously.

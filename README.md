@@ -1,0 +1,33 @@
+# Sandbox Credential Binding (SCB)
+
+**Status:** Draft Specification (`v0.1`) · MIT
+
+A minimal, standards-based specification and conformance suite for binding
+authenticated HTTP access to sandboxes without placing real secrets inside
+them.
+
+## Position in the standards stack
+
+SCB is designed to sit between the identity and transport standards you already
+use:
+
+| Layer | Existing Standards |
+| --- | --- |
+| **Upstream identity & token minting** | OAuth 2.0 (RFC 6749), Device Flow (RFC 8628), Token Exchange (RFC 8693), OIDC, SPIFFE / IETF WIMSE, DPoP (RFC 9449) |
+| **Wire transport & auth slots** | TLS 1.3 & SNI (RFC 8446 / 6066), HTTP & `CONNECT` (RFC 9110), HTTP/2 (RFC 9113), URI Syntax (RFC 3986), Bearer (RFC 6750), Basic (RFC 7617) |
+| **SCB v0.1 (binding layer)** | Zero-secret **Profile** & **Grant** JSON model, egress-proxy substitution & confused-deputy rules, and 21 conformance vectors (`SCB-01`–`SCB-19` end-to-end; `SCB-20`–`SCB-21` v0.1 admission stubs) |
+
+## Repository layout
+
+- [`spec/sandbox-credential-binding-v0.1.md`](spec/sandbox-credential-binding-v0.1.md) — Normative v0.1 draft specification.
+- [`conformance/v0.1/`](conformance/v0.1/) — Declarative JSON conformance vectors (`SCB-01.json`–`SCB-21.json`).
+- [`site/`](site/) — Documentation website (Next.js + Geistdocs/Fumadocs).
+- [`locald.toml`](locald.toml) — Optional local dev preview configuration (`https://scb.localhost`).
+
+## Local documentation preview
+
+```bash
+cd site
+pnpm install
+pnpm dev
+```

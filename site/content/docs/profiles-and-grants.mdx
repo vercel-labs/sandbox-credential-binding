@@ -1,0 +1,279 @@
+---
+title: Profiles & Grants
+description: Placement quick-reference, Authoring vs. Resolved Grants, L7 allow/deny rules, and OAuth rotation mechanics.
+---
+
+SCB separates a **Credential Profile** (zero-secret, shareable, committable to git) from a **two-layer Credential Grant**:
+
+1. **Authoring Grant (Host-facing):** Binds a profile (by registered `profile-id` or inline object) to secret material (`ref` URI or `inline` value) plus an explicit `expires_at` timestamp.
+2. **Resolved Proxy Grant (Proxy-facing):** Produced by the trusted host runtime after resolving external secret references and minting ≥128-bit placeholders (**22 unpadded base64url chars** or **32 lowercase hex chars**, spec §5.1). Only self-contained in-memory grants ever reach the egress proxy.
+
+## Placement quick-reference
+
+Every object in SCB v0.1 rejects unknown fields unless the key starts with `x-` (spec §4). By default, endpoint `port` is `443`, credential `required` is `true`, `placeholder_prefix` is `"scb_ph_v1_"`, and grant `mode` is `"placeholder"`. Wildcard hosts (`*.example.com`) require at least two trailing labels; bare `*` and IP wildcards are rejected.
+
+| Placement `kind`               | Capability           | Required fields                             | `mode: "inject"`? | Wire behavior                                                                                                      |
+| ------------------------------ | -------------------- | ------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `authorization`                | `scb.core`           | `scheme` (not `basic` / `aws4-hmac-sha256`) | Yes               | Matches/replaces `<scheme> <token>`, preserving client scheme casing                                               |
+| `authorization_basic_password` | `scb.core`           | —                                           | No                | Decodes RFC 7617 Basic on first `:`, replaces password, preserves user & `:` in secrets                            |
+| `header`                       | `scb.core`           | `name` (optional `prefix`)                  | Yes               | Case-insensitive header match/replace (`<prefix><secret>`); forbids `host`, `authorization`, hop-by-hop, `:pseudo` |
+| `authorization_basic_username` | `scb.basic_username` | —                                           | No                | Decodes Basic on first `:`, replaces username, preserves password                                                  |
+| `query`                        | `scb.query`          | `param`                                     | Yes               | Percent-encodes secret per RFC 3986; rejects duplicate query parameter                                             |
+| `path_template`                | `scb.path_template`  | `pattern` (`{credential}` segment)          | No                | Substitutes path segment; logs MUST redact resolved path                                                           |
+| `aws_sigv4`                    | `scb.aws_sigv4`      | `service`, `region` (or `"*"`)              | No                | Verifies `AWS_ACCESS_KEY_ID` placeholder and re-signs request upstream                                             |
+
+Per-endpoint `credentials: ["id"]` optionally restricts a multi-credential profile so only listed credential IDs apply to that endpoint (omitted binds all profile credentials).
+
+---
+
+## Authoring vs. resolved grants
+
+Suppose a host runtime binds `github-repo-readonly` (full profile below) to a secret in 1Password.
+
+### Authoring grant
+
+Submitted to the trusted host runtime with an external secret reference:
+
+```json
+{
+  "spec_version": "0.1",
+  "grant_id": "gr-github-ro",
+  "mode": "placeholder",
+  "expires_at": "2026-12-08T22:00:00Z",
+  "profile": "github-repo-readonly",
+  "bindings": {
+    "token": {
+      "secret": { "kind": "ref", "uri": "op://Engineering/GitHub-RO/token" }
+    }
+  }
+}
+```
+
+### Resolved proxy grant
+
+Installed on the egress proxy after the host runtime resolves `op://`, mints a 128-bit placeholder (32 hex chars below), and injects `GH_TOKEN`/`GITHUB_TOKEN` into the sandbox:
+
+```json
+{
+  "spec_version": "0.1",
+  "grant_id": "gr-github-ro",
+  "mode": "placeholder",
+  "expires_at": "2026-12-08T22:00:00Z",
+  "profile": {
+    "spec_version": "0.1",
+    "id": "github-repo-readonly",
+    "display_name": "GitHub (Read-Only Repo Access)",
+    "credentials": [
+      {
+        "id": "token",
+        "env": ["GH_TOKEN", "GITHUB_TOKEN"],
+        "placements": [
+          { "kind": "authorization", "scheme": "bearer" },
+          { "kind": "authorization_basic_password" }
+        ]
+      }
+    ],
+    "endpoints": [
+      {
+        "host": "api.github.com",
+        "port": 443,
+        "rules": [
+          { "action": "allow", "methods": ["GET", "HEAD"], "paths": ["/repos/org/repo/**"] }
+        ]
+      },
+      {
+        "host": "github.com",
+        "port": 443,
+        "rules": [
+          {
+            "action": "allow",
+            "methods": ["GET", "POST"],
+            "paths": ["/org/repo.git/info/refs", "/org/repo.git/git-upload-pack"]
+          }
+        ]
+      }
+    ]
+  },
+  "bindings": {
+    "token": {
+      "placeholder": "scb_ph_v1_7f3c9a2e1b8d4056a91c2e8f4b0d6a12",
+      "secret": { "kind": "inline", "value": "github_pat_..." }
+    }
+  }
+}
+```
+
+`expires_at` is always required (`null` is only accepted when the runtime explicitly permits non-expiring grants; omitting the key is always rejected).
+
+---
+
+## 1. Custom headers & L7 rules
+
+This example uses `header` (`prefix`) with `scb.l7_rules` `allow`/`deny` precedence. It binds an internal API key sent in `X-Internal-Key` with prefix `ApiKey ` across `*.internal.example.com`, allows general `/v1/**` calls, and explicitly **denies** `/v1/tokens/**` so the sandbox cannot mint new credentials (spec §9.2):
+
+```json
+{
+  "spec_version": "0.1",
+  "id": "internal-api-scoped",
+  "display_name": "Internal API (No Token Minting)",
+  "credentials": [
+    {
+      "id": "api_key",
+      "env": ["INTERNAL_API_KEY"],
+      "placements": [{ "kind": "header", "name": "x-internal-key", "prefix": "ApiKey " }]
+    }
+  ],
+  "endpoints": [
+    {
+      "host": "*.internal.example.com",
+      "port": 443,
+      "rules": [
+        { "action": "allow", "methods": ["GET", "POST"], "paths": ["/v1/**"] },
+        { "action": "deny", "paths": ["/v1/tokens/**"] }
+      ]
+    }
+  ]
+}
+```
+
+### Rule evaluation order
+
+`scb.l7_rules` evaluates endpoint rules in a fixed order (spec §6.3–6.4):
+
+1. **Path canonicalization runs first.** Dot segments (`..`, `%2e%2e`) are collapsed per RFC 3986; encoded slashes (`%2f`) and backslashes fail closed with `400 scb_malformed_path`.
+2. **Explicit `deny` wins over `allow`.** A `POST /v1/tokens/create` request matches both rules above and fails closed with `403 scb_endpoint_denied`.
+3. **Default decision.** When an endpoint has any `allow` rule, unmatched requests fail closed (`403 scb_endpoint_denied`). When an endpoint has _only_ `deny` rules, unmatched requests are allowed.
+4. **Glob matching.** `**` matches zero or more path segments, so `/v1/**` matches `/v1` as well as `/v1/items/42`.
+5. **Orthogonality ([`SCB-15`](/docs/conformance#SCB-15)).** Requests that do not carry a matching placeholder are not blocked by SCB endpoint rules; they follow the sandbox's outer network policy.
+
+---
+
+## 2. OAuth & ambient headers
+
+Combining `placeholder`, `inject`, and live OAuth rotation in SCB v0.1 starts with grant-level `mode`:
+
+- **`mode: "placeholder"` (`scb.core`):** Guest carries a placeholder in env/files; proxy substitutes only when presented in the declared slot.
+- **`mode: "inject"` (`scb.inject`):** Proxy stamps the declared header unconditionally on matching requests—useful for ambient routing headers like `x-vercel-ai-gateway-team` that client SDKs do not send. In `inject` mode, each bound credential must declare **exactly one** placement of kind `authorization`, `header`, or `query`; two `inject` grants overlapping on the same `(host, port)` and **same wire slot** are rejected at admission with `scb_grant_conflict` ([`SCB-17`](/docs/conformance#SCB-17)).
+
+Combining a `placeholder` grant (`Authorization: Bearer`) and an `inject` grant (`x-vercel-ai-gateway-team`) on `ai-gateway.vercel.sh:443` creates no slot conflict:
+
+```json
+{
+  "spec_version": "0.1",
+  "grant_id": "gr-ai-gateway-token",
+  "mode": "placeholder",
+  "expires_at": "2026-12-08T23:00:00Z",
+  "profile": {
+    "spec_version": "0.1",
+    "id": "ai-gateway-token",
+    "display_name": "AI Gateway Access Token",
+    "credentials": [
+      {
+        "id": "access_token",
+        "env": ["AI_GATEWAY_API_KEY"],
+        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+      }
+    ],
+    "endpoints": [{ "host": "ai-gateway.vercel.sh", "port": 443 }]
+  },
+  "bindings": {
+    "access_token": {
+      "placeholder": "scb_ph_v1_4d91a0e8c2b73f6510a2b4c6d8e0f123",
+      "secret": { "kind": "inline", "value": "vca_..." }
+    }
+  }
+}
+```
+
+```json
+{
+  "spec_version": "0.1",
+  "grant_id": "gr-ai-gateway-team",
+  "mode": "inject",
+  "expires_at": "2026-12-08T23:00:00Z",
+  "profile": {
+    "spec_version": "0.1",
+    "id": "ai-gateway-team-header",
+    "display_name": "AI Gateway Team Routing Header",
+    "credentials": [
+      {
+        "id": "team_id",
+        "placements": [{ "kind": "header", "name": "x-vercel-ai-gateway-team" }]
+      }
+    ],
+    "endpoints": [{ "host": "ai-gateway.vercel.sh", "port": 443 }]
+  },
+  "bindings": {
+    "team_id": {
+      "secret": { "kind": "inline", "value": "team_..." }
+    }
+  }
+}
+```
+
+### Live OAuth rotation rules
+
+Control-plane rotation ([`SCB-10`](/docs/conformance#SCB-10), spec §5.2 & §7.2) relies on three rules:
+
+1. **Persist the placeholder mapping.** Store (`sandbox_id`, `grant_id`, `credential_id`) mapped to `placeholder` in trusted host state so rotation re-submits the exact same placeholder without changing guest env.
+2. **Clamp `expires_at`.** If the upstream OAuth token expires sooner than the Authoring Grant's `expires_at`, the host runtime MUST clamp the Resolved Proxy Grant's `expires_at` to `min(requested, upstream)`.
+3. **Update atomically without widening scope.** Re-admitting the same `grant_id` with identical or narrower endpoints and rules swaps the secret and extends TTL; if validation fails, the existing active grant stays in place until its original expiry.
+
+---
+
+## 3. Custom prefixes & Basic auth
+
+This Stripe example uses `scb.basic_username` and `scb.l7_rules`. Some SDKs locally validate a key prefix before dialing; `placeholder_prefix` satisfies local validation without imitating real vendor prefixes (`ghp_`, `AKIA`) that trigger git push-protection scanners (spec §9.7):
+
+```json
+{
+  "spec_version": "0.1",
+  "id": "stripe-test-readonly",
+  "display_name": "Stripe Test Mode (Read-Only)",
+  "credentials": [
+    {
+      "id": "secret_key",
+      "env": ["STRIPE_API_KEY"],
+      "placeholder_prefix": "sk_test_scb_",
+      "placements": [
+        { "kind": "authorization", "scheme": "bearer" },
+        { "kind": "authorization_basic_username" }
+      ]
+    }
+  ],
+  "endpoints": [
+    {
+      "host": "api.stripe.com",
+      "port": 443,
+      "rules": [{ "action": "allow", "methods": ["GET", "HEAD"], "paths": ["/v1/**"] }]
+    }
+  ]
+}
+```
+
+## 4. Templated config files
+
+When tools read credentials from a config file (such as a private npm registry's `~/.npmrc`) rather than an env var, the **Sandbox Runtime** (not the egress proxy) renders `files[]` inside the sandbox replacing `{{placeholder}}` with the minted placeholder. `mode` is an optional POSIX file mode in decimal (`384` = octal `0600`, the default):
+
+```json
+{
+  "spec_version": "0.1",
+  "id": "npm-private",
+  "display_name": "Private npm Registry",
+  "credentials": [
+    {
+      "id": "auth_token",
+      "env": ["NPM_TOKEN"],
+      "files": [
+        {
+          "path": "/root/.npmrc",
+          "mode": 384,
+          "content": "//registry.npmjs.org/:_authToken={{placeholder}}\n"
+        }
+      ],
+      "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+    }
+  ],
+  "endpoints": [{ "host": "registry.npmjs.org", "port": 443 }]
+}
+```

@@ -1,0 +1,15 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc", "react", "nextjs", "jsx-a11y"],
+  "categories": { "correctness": "error" },
+  "env": { "node": true, "browser": true },
+  "ignorePatterns": [
+    ".next/**",
+    ".source/**",
+    ".vercel/**",
+    "coverage/**",
+    "dist/**",
+    "out/**",
+    "next-env.d.ts"
+  ]
+}

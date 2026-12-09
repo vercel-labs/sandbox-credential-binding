@@ -1,0 +1,105 @@
+@import "tailwindcss";
+@import "fumadocs-ui/css/shadcn.css";
+@import "fumadocs-ui/css/preset.css";
+@import "tw-animate-css";
+
+/* Geist design layer from the package. theme.css already @sources the package
+   dist and streamdown, so don't re-@source those here; only @source your own
+   files if Tailwind misses them. Keep app-only deltas below. */
+@import "@vercel/geistdocs/theme.css";
+
+/* App-only override: this template uses the 200 surface as the page
+   background (the package defaults to background-100). */
+@layer base {
+  body {
+    @apply bg-background-200 text-gray-1000;
+  }
+
+  /* Geist Sans is loaded from the `geist` npm package, which exposes the
+     `--font-geist-sans` variable. Alias it so `font-sans`/`--font-sans`
+     resolves to it. */
+  :root {
+    --font-sans: var(--font-geist-sans);
+    --font-mono: var(--font-geist-mono);
+  }
+}
+
+/* Align docs content with navbar on mobile */
+/*
+ * On mobile the sticky MobileDocsBar abuts the navbar via a negative top
+ * margin, which would otherwise overlap and clip the page breadcrumb rendered
+ * above it. Hide the breadcrumb on mobile so the bar sits flush under the
+ * navbar; it stays visible on desktop, where the bar is hidden.
+ */
+@container (max-width: 960px) {
+  #nd-page {
+    @apply px-6;
+  }
+
+  #nd-page > .text-gray-900:first-child {
+    @apply hidden;
+  }
+}
+
+/* TOC and footer links use gray-1000 */
+#nd-toc {
+  @apply text-gray-1000 md:pl-6;
+}
+
+#nd-toc a {
+  @apply text-gray-900 hover:text-gray-1000;
+  text-wrap: balance;
+}
+
+#nd-toc a[data-active="true"] {
+  @apply text-gray-1000;
+}
+
+/* Typographic craft: balanced headings & nav, pretty prose, atomic inline code */
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+}
+
+#nd-sidebar a,
+aside nav a {
+  text-wrap: balance;
+}
+
+main p,
+main li,
+article p,
+article li,
+.prose p,
+.prose li {
+  text-wrap: pretty;
+}
+
+/* Keep short/medium inline code atomic so IDs like SCB-02 and gr-host-b never
+   split mid-hyphen; allow wrapping as a safety valve inside narrow table cells. */
+:not(pre) > code {
+  white-space: nowrap;
+}
+
+td code,
+th code {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+/* Keep linked short code pills (like SCB-10) atomic even inside tables */
+td a > code,
+th a > code {
+  white-space: nowrap;
+}
+
+.scb-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.scb-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}

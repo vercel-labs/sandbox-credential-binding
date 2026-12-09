@@ -1,0 +1,10 @@
+# system files
+.DS_Store
+
+# local tooling & env
+.vercel
+.env*.local
+*.log
+
+# dependencies & build artifacts
+node_modules

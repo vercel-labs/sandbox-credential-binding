@@ -588,6 +588,217 @@ function validateEndpoint(
   return raw as ScbEndpointDeclaration;
 }
 
+function validateProfile(
+  rawProfile: unknown,
+  mode: ScbGrantMode,
+  reasons: string[],
+): Map<string, ScbCredentialDeclaration> {
+  const credMap = new Map<string, ScbCredentialDeclaration>();
+  if (!isPlainObject(rawProfile)) {
+    reasons.push(
+      "grant.profile: Resolved Proxy Grant must contain an inline Profile object (§4.4.1)",
+    );
+    return credMap;
+  }
+
+  checkUnknownKeys(rawProfile, PROFILE_KEYS, "grant.profile", reasons);
+
+  if (rawProfile.spec_version !== "0.1") {
+    reasons.push('grant.profile.spec_version: must equal "0.1"');
+  }
+  if (typeof rawProfile.id !== "string" || !PROFILE_ID_RE.test(rawProfile.id)) {
+    reasons.push("grant.profile.id: must match SCB profile-id grammar");
+  }
+  if (
+    rawProfile.display_name !== undefined &&
+    typeof rawProfile.display_name !== "string"
+  ) {
+    reasons.push("grant.profile.display_name: must be a string");
+  }
+  if (
+    rawProfile.description !== undefined &&
+    typeof rawProfile.description !== "string"
+  ) {
+    reasons.push("grant.profile.description: must be a string");
+  }
+
+  if (
+    !Array.isArray(rawProfile.credentials) ||
+    rawProfile.credentials.length === 0
+  ) {
+    reasons.push("grant.profile.credentials: must be a non-empty array");
+  } else {
+    for (let i = 0; i < rawProfile.credentials.length; i += 1) {
+      const cred = validateCredential(
+        rawProfile.credentials[i],
+        `grant.profile.credentials[${i}]`,
+        mode,
+        reasons,
+      );
+      if (cred && typeof cred.id === "string") {
+        if (credMap.has(cred.id)) {
+          reasons.push(
+            `grant.profile.credentials[${i}].id: duplicate credential id "${cred.id}"`,
+          );
+        } else {
+          credMap.set(cred.id, cred);
+        }
+      }
+    }
+  }
+
+  const credIds = new Set(credMap.keys());
+  if (!Array.isArray(rawProfile.endpoints) || rawProfile.endpoints.length === 0) {
+    reasons.push("grant.profile.endpoints: must be a non-empty array");
+  } else {
+    for (let i = 0; i < rawProfile.endpoints.length; i += 1) {
+      validateEndpoint(
+        rawProfile.endpoints[i],
+        `grant.profile.endpoints[${i}]`,
+        credIds,
+        reasons,
+      );
+    }
+  }
+
+  return credMap;
+}
+
+function validateBindings(
+  rawBindings: unknown,
+  credMap: ReadonlyMap<string, ScbCredentialDeclaration>,
+  mode: ScbGrantMode,
+  requirePlaceholders: boolean,
+  reasons: string[],
+): void {
+  if (!isPlainObject(rawBindings)) {
+    reasons.push(
+      "grant.bindings: must be an object mapping credential_id to binding",
+    );
+    return;
+  }
+
+  const seenPlaceholders = new Set<string>();
+
+  for (const credId of Object.keys(rawBindings)) {
+    const cred = credMap.get(credId);
+    if (!cred) {
+      reasons.push(
+        `grant.bindings.${credId}: unknown credential_id not declared in profile.credentials`,
+      );
+      continue;
+    }
+
+    const binding = rawBindings[credId];
+    const bPath = `grant.bindings.${credId}`;
+
+    if (!isPlainObject(binding)) {
+      reasons.push(`${bPath}: binding entry must be an object`);
+      continue;
+    }
+    checkUnknownKeys(binding, BINDING_KEYS, bPath, reasons);
+
+    if (mode === "inject") {
+      if (binding.placeholder !== undefined) {
+        reasons.push(
+          `${bPath}.placeholder: must be omitted when mode is "inject" (§4.4.2)`,
+        );
+      }
+    } else if (binding.placeholder === undefined) {
+      if (requirePlaceholders) {
+        reasons.push(
+          `${bPath}.placeholder: required in Resolved Proxy Grant for mode "placeholder"`,
+        );
+      }
+    } else if (typeof binding.placeholder !== "string") {
+      reasons.push(`${bPath}.placeholder: must be a string`);
+    } else if (
+      !isValidPlaceholderValue(binding.placeholder, cred.placeholder_prefix)
+    ) {
+      reasons.push(
+        `${bPath}.placeholder: must satisfy SCB placeholder-value grammar (§4.1, §5.1)`,
+      );
+    } else if (seenPlaceholders.has(binding.placeholder)) {
+      reasons.push(`${bPath}.placeholder: duplicate placeholder within grant`);
+    } else {
+      seenPlaceholders.add(binding.placeholder);
+    }
+
+    // Secret descriptor checks (never include secret.value or secret.uri in reasons).
+    const secret = binding.secret;
+    if (!isPlainObject(secret)) {
+      reasons.push(`${bPath}.secret: must be an object`);
+      continue;
+    }
+    if (secret.kind === "ref") {
+      checkUnknownKeys(secret, REF_SECRET_KEYS, `${bPath}.secret`, reasons);
+      reasons.push(
+        `${bPath}.secret: unresolved secret.kind "ref" is forbidden in Resolved Proxy Grants (§4.4.2, SCB-13)`,
+      );
+      continue;
+    }
+    if (secret.kind !== "inline") {
+      reasons.push(`${bPath}.secret.kind: must be "inline"`);
+      continue;
+    }
+    checkUnknownKeys(secret, INLINE_SECRET_KEYS, `${bPath}.secret`, reasons);
+    if (typeof secret.value !== "string" || secret.value.length === 0) {
+      reasons.push(`${bPath}.secret.value: must be a non-empty string`);
+      continue;
+    }
+
+    const hasHeaderPlacement =
+      Array.isArray(cred.placements) &&
+      cred.placements.some(
+        (p) => isPlainObject(p) && isHeaderBasedPlacement(p as ScbPlacement),
+      );
+    if (hasHeaderPlacement && HEADER_UNSAFE_RE.test(secret.value)) {
+      reasons.push(
+        `${bPath}.secret.value: must not contain CR, LF, or NUL bytes for header-based placements (§5.2, §6.1)`,
+      );
+    }
+  }
+
+  for (const [credId, cred] of credMap.entries()) {
+    const isRequired = cred.required !== false;
+    if (isRequired && !Object.prototype.hasOwnProperty.call(rawBindings, credId)) {
+      reasons.push(
+        `grant.bindings: missing required credential binding "${credId}"`,
+      );
+    }
+  }
+}
+
+function findIntraGrantCollision(
+  grant: ScbGrant,
+  mode: ScbGrantMode,
+): string | null {
+  if (mode !== "placeholder") {
+    return null;
+  }
+  const seenEnv = new Set<string>();
+  const seenFilePaths = new Set<string>();
+  for (const cred of grant.profile.credentials) {
+    if (cred.env) {
+      for (const envName of cred.env) {
+        if (seenEnv.has(envName)) {
+          return `grant "${grant.grant_id}": colliding environment variable "${envName}" across credentials (§5.3)`;
+        }
+        seenEnv.add(envName);
+      }
+    }
+    if (cred.files) {
+      for (const file of cred.files) {
+        if (seenFilePaths.has(file.path)) {
+          return `grant "${grant.grant_id}": colliding file template path "${file.path}" across credentials`;
+        }
+        seenFilePaths.add(file.path);
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Validates a single SCB v0.1 Resolved Proxy Grant (spec §4.2, §4.3, §4.4, §5.3, §6.1).
  * Never includes secret bytes or external secret URIs in returned `reasons`.
@@ -645,171 +856,14 @@ export function validateScbGrant(
     );
   }
 
-  // Profile validation (§4.2) — Resolved Proxy Grant requires inline Profile object.
-  const credMap = new Map<string, ScbCredentialDeclaration>();
-  if (!isPlainObject(input.profile)) {
-    reasons.push(
-      "grant.profile: Resolved Proxy Grant must contain an inline Profile object (§4.4.1)",
-    );
-  } else {
-    const profile = input.profile;
-    checkUnknownKeys(profile, PROFILE_KEYS, "grant.profile", reasons);
-
-    if (profile.spec_version !== "0.1") {
-      reasons.push('grant.profile.spec_version: must equal "0.1"');
-    }
-    if (typeof profile.id !== "string" || !PROFILE_ID_RE.test(profile.id)) {
-      reasons.push("grant.profile.id: must match SCB profile-id grammar");
-    }
-    if (
-      profile.display_name !== undefined &&
-      typeof profile.display_name !== "string"
-    ) {
-      reasons.push("grant.profile.display_name: must be a string");
-    }
-    if (
-      profile.description !== undefined &&
-      typeof profile.description !== "string"
-    ) {
-      reasons.push("grant.profile.description: must be a string");
-    }
-
-    if (!Array.isArray(profile.credentials) || profile.credentials.length === 0) {
-      reasons.push("grant.profile.credentials: must be a non-empty array");
-    } else {
-      for (let i = 0; i < profile.credentials.length; i += 1) {
-        const cred = validateCredential(
-          profile.credentials[i],
-          `grant.profile.credentials[${i}]`,
-          mode,
-          reasons,
-        );
-        if (cred && typeof cred.id === "string") {
-          if (credMap.has(cred.id)) {
-            reasons.push(
-              `grant.profile.credentials[${i}].id: duplicate credential id "${cred.id}"`,
-            );
-          } else {
-            credMap.set(cred.id, cred);
-          }
-        }
-      }
-    }
-
-    const credIds = new Set(credMap.keys());
-    if (!Array.isArray(profile.endpoints) || profile.endpoints.length === 0) {
-      reasons.push("grant.profile.endpoints: must be a non-empty array");
-    } else {
-      for (let i = 0; i < profile.endpoints.length; i += 1) {
-        validateEndpoint(
-          profile.endpoints[i],
-          `grant.profile.endpoints[${i}]`,
-          credIds,
-          reasons,
-        );
-      }
-    }
-  }
-
-  // Bindings validation (§4.4.1, §4.4.2, §6.1 Step 4).
-  if (!isPlainObject(input.bindings)) {
-    reasons.push("grant.bindings: must be an object mapping credential_id to binding");
-  } else {
-    const bindings = input.bindings;
-    const seenPlaceholders = new Set<string>();
-
-    for (const credId of Object.keys(bindings)) {
-      if (!credMap.has(credId)) {
-        reasons.push(
-          `grant.bindings.${credId}: unknown credential_id not declared in profile.credentials`,
-        );
-        continue;
-      }
-
-      const cred = credMap.get(credId)!;
-      const binding = bindings[credId];
-      const bPath = `grant.bindings.${credId}`;
-
-      if (!isPlainObject(binding)) {
-        reasons.push(`${bPath}: binding entry must be an object`);
-        continue;
-      }
-      checkUnknownKeys(binding, BINDING_KEYS, bPath, reasons);
-
-      // Placeholder checks
-      if (mode === "inject") {
-        if (binding.placeholder !== undefined) {
-          reasons.push(
-            `${bPath}.placeholder: must be omitted when mode is "inject" (§4.4.2)`,
-          );
-        }
-      } else {
-        if (binding.placeholder === undefined) {
-          if (requirePlaceholders) {
-            reasons.push(
-              `${bPath}.placeholder: required in Resolved Proxy Grant for mode "placeholder"`,
-            );
-          }
-        } else if (typeof binding.placeholder !== "string") {
-          reasons.push(`${bPath}.placeholder: must be a string`);
-        } else if (
-          !isValidPlaceholderValue(binding.placeholder, cred.placeholder_prefix)
-        ) {
-          reasons.push(
-            `${bPath}.placeholder: must satisfy SCB placeholder-value grammar (§4.1, §5.1)`,
-          );
-        } else if (seenPlaceholders.has(binding.placeholder)) {
-          reasons.push(
-            `${bPath}.placeholder: duplicate placeholder within grant`,
-          );
-        } else {
-          seenPlaceholders.add(binding.placeholder);
-        }
-      }
-
-      // Secret descriptor checks (NEVER include secret.value or secret.uri in reasons)
-      const secret = binding.secret;
-      if (!isPlainObject(secret)) {
-        reasons.push(`${bPath}.secret: must be an object`);
-        continue;
-      }
-      if (secret.kind === "ref") {
-        checkUnknownKeys(secret, REF_SECRET_KEYS, `${bPath}.secret`, reasons);
-        reasons.push(
-          `${bPath}.secret: unresolved secret.kind "ref" is forbidden in Resolved Proxy Grants (§4.4.2, SCB-13)`,
-        );
-        continue;
-      }
-      if (secret.kind !== "inline") {
-        reasons.push(`${bPath}.secret.kind: must be "inline"`);
-        continue;
-      }
-      checkUnknownKeys(secret, INLINE_SECRET_KEYS, `${bPath}.secret`, reasons);
-      if (typeof secret.value !== "string" || secret.value.length === 0) {
-        reasons.push(`${bPath}.secret.value: must be a non-empty string`);
-        continue;
-      }
-
-      const hasHeaderPlacement =
-        Array.isArray(cred.placements) &&
-        cred.placements.some((p) => isPlainObject(p) && isHeaderBasedPlacement(p as ScbPlacement));
-      if (hasHeaderPlacement && HEADER_UNSAFE_RE.test(secret.value)) {
-        reasons.push(
-          `${bPath}.secret.value: must not contain CR, LF, or NUL bytes for header-based placements (§5.2, §6.1)`,
-        );
-      }
-    }
-
-    // Check every required credential has a binding.
-    for (const [credId, cred] of credMap.entries()) {
-      const isRequired = cred.required !== false;
-      if (isRequired && !Object.prototype.hasOwnProperty.call(bindings, credId)) {
-        reasons.push(
-          `grant.bindings: missing required credential binding "${credId}"`,
-        );
-      }
-    }
-  }
+  const credMap = validateProfile(input.profile, mode, reasons);
+  validateBindings(
+    input.bindings,
+    credMap,
+    mode,
+    requirePlaceholders,
+    reasons,
+  );
 
   if (reasons.length > 0) {
     return {
@@ -820,38 +874,13 @@ export function validateScbGrant(
   }
 
   const grant = input as unknown as ScbGrant;
-  // Re-verify intra-grant env / file collisions cleanly.
-  const seenEnv = new Set<string>();
-  const seenFilePaths = new Set<string>();
-  for (const cred of grant.profile.credentials) {
-    if (mode === "placeholder" && cred.env) {
-      for (const envName of cred.env) {
-        if (seenEnv.has(envName)) {
-          return {
-            ok: false,
-            error: "scb_grant_conflict",
-            reasons: [
-              `grant "${grant.grant_id}": colliding environment variable "${envName}" across credentials (§5.3)`,
-            ],
-          };
-        }
-        seenEnv.add(envName);
-      }
-    }
-    if (mode === "placeholder" && cred.files) {
-      for (const file of cred.files) {
-        if (seenFilePaths.has(file.path)) {
-          return {
-            ok: false,
-            error: "scb_grant_conflict",
-            reasons: [
-              `grant "${grant.grant_id}": colliding file template path "${file.path}" across credentials`,
-            ],
-          };
-        }
-        seenFilePaths.add(file.path);
-      }
-    }
+  const collision = findIntraGrantCollision(grant, mode);
+  if (collision !== null) {
+    return {
+      ok: false,
+      error: "scb_grant_conflict",
+      reasons: [collision],
+    };
   }
 
   return {

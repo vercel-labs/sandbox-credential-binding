@@ -488,4 +488,132 @@ describe("files[] templating, basePolicy composition, ports, and determinism", (
     assert.equal(denyRes.error, "scb_unsupported");
     assert.deepEqual(denyRes.missing_capabilities, ["scb.l7_rules"]);
   });
+
+  it("preserves outer basePolicy response denials ahead of lowered SCB rules and rejects conflicting non-response basePolicy rules", () => {
+    const grant = makeGrant();
+    const adminDenyRule = {
+      match: { path: { startsWith: "/admin" } },
+      response: { statusCode: 403, body: "outer firewall deny" },
+    };
+
+    // Exact host basePolicy denial stays FIRST (before SCB transform rules).
+    const exactRes = lowerScbGrantsToNetworkPolicy([grant], {
+      target: "vercel-sandbox-v5",
+      placeholderStrategy: "match-headers",
+      basePolicy: { allow: { "api.example.test": [adminDenyRule] } },
+      nowMs: NOW_MS,
+    });
+    assert.equal(exactRes.ok, true);
+    const exactRules = exactRes.networkPolicy.allow["api.example.test"];
+    assert.deepEqual(exactRules[0], adminDenyRule);
+    assert.ok("transform" in exactRules[1]);
+
+    // Covering wildcard basePolicy denial is inherited ahead of exact host SCB rules.
+    const wildcardRes = lowerScbGrantsToNetworkPolicy([grant], {
+      target: "vercel-sandbox-v5",
+      placeholderStrategy: "match-headers",
+      basePolicy: { allow: { "*.example.test": [adminDenyRule] } },
+      nowMs: NOW_MS,
+    });
+    assert.equal(wildcardRes.ok, true);
+    const inheritedRules = wildcardRes.networkPolicy.allow["api.example.test"];
+    assert.deepEqual(inheritedRules[0], adminDenyRule);
+    assert.ok("transform" in inheritedRules[1]);
+
+    // Existing non-response transform rule in basePolicy fails closed unless widenOuterPolicy: true.
+    const conflictingBase = {
+      allow: {
+        "api.example.test": [{ transform: [{ headers: { "X-Outer": "1" } }] }],
+      },
+    };
+    const refused = lowerScbGrantsToNetworkPolicy([grant], {
+      target: "vercel-sandbox-v5",
+      placeholderStrategy: "match-headers",
+      basePolicy: conflictingBase,
+      nowMs: NOW_MS,
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.error, "scb_grant_conflict");
+  });
+
+  it("orders wrong-slot misbound deny rules BEFORE match-headers transforms so valid Authorization does not shadow X-API-Key replay", () => {
+    const grant = makeGrant();
+    const res = lowerScbGrantsToNetworkPolicy([grant], {
+      target: "vercel-sandbox-v5",
+      placeholderStrategy: "match-headers",
+      emitMisboundDenyRules: true,
+      nowMs: NOW_MS,
+    });
+    assert.equal(res.ok, true);
+    const rules = res.networkPolicy.allow["api.example.test"];
+    const firstTransformIdx = rules.findIndex((r) => "transform" in r);
+    const xApiKeyMisboundIdx = rules.findIndex(
+      (r) =>
+        "response" in r &&
+        r.response.body === '{"error":"scb_placeholder_misbound"}' &&
+        r.match?.headers?.[0]?.key?.regex === "^(?i:x-api-key)$",
+    );
+    assert.ok(firstTransformIdx > 0);
+    assert.ok(xApiKeyMisboundIdx >= 0);
+    assert.ok(
+      xApiKeyMisboundIdx < firstTransformIdx,
+      "wrong-slot misbound 403 rule must precede match-headers transform",
+    );
+  });
+
+  it("merges same-host unguarded multi-slot inject grants into one transform and rejects non-mergeable overlapping multi-slot inject grants", () => {
+    const gAuth = makeGrant({
+      grant_id: "gr-auth",
+      mode: "inject",
+      bindings: { token: { secret: { kind: "inline", value: "sec-auth" } } },
+    });
+    const gApiKey = makeGrant({
+      grant_id: "gr-apikey",
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "apikey-profile",
+        credentials: [
+          {
+            id: "api_key",
+            placements: [{ kind: "header", name: "X-API-Key" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: { api_key: { secret: { kind: "inline", value: "sec-key" } } },
+    });
+
+    // Exact same host, both unguarded -> merged into a single transform rule with BOTH headers!
+    const merged = lowerScbGrantsToNetworkPolicy([gAuth, gApiKey], {
+      target: "vercel-sandbox-v5",
+      placeholderStrategy: "fail-closed",
+      nowMs: NOW_MS,
+    });
+    assert.equal(merged.ok, true);
+    const rules = merged.networkPolicy.allow["api.example.test"];
+    assert.equal(rules.length, 1);
+    assert.deepEqual(rules[0], {
+      transform: [
+        {
+          headers: {
+            Authorization: "Bearer sec-auth",
+            "X-API-Key": "sec-key",
+          },
+        },
+      ],
+    });
+
+    // Overlapping wildcard host on different slot -> cannot merge safely under first-match-wins -> scb_grant_conflict!
+    const gWildcard = structuredClone(gApiKey);
+    gWildcard.grant_id = "gr-wildcard";
+    gWildcard.profile.endpoints[0].host = "*.example.test";
+    const conflict = lowerScbGrantsToNetworkPolicy([gAuth, gWildcard], {
+      target: "vercel-sandbox-v5",
+      placeholderStrategy: "fail-closed",
+      nowMs: NOW_MS,
+    });
+    assert.equal(conflict.ok, false);
+    assert.equal(conflict.error, "scb_grant_conflict");
+  });
 });

@@ -301,6 +301,7 @@ type UnconditionalSlotClaim = {
   host: string;
   slot: string;
   methods: Set<string> | null;
+  hasAllowRules: boolean;
 };
 
 type ResolvedPlaceholderRecord = {
@@ -578,6 +579,7 @@ export function lowerScbGrantsToNetworkPolicy(
             host: endpoint.host,
             slot: headerSlotOfPlacement(headerPlacement),
             methods,
+            hasAllowRules: allowRules.length > 0,
           });
         }
       }
@@ -589,13 +591,25 @@ export function lowerScbGrantsToNetworkPolicy(
       const a = unconditionalClaims[i]!;
       const b = unconditionalClaims[j]!;
       if (
-        a.slot === b.slot &&
         hostsOverlap(a.host, b.host) &&
         methodsOverlap(a.methods, b.methods)
       ) {
-        return fail("scb_grant_conflict", [], [
-          `overlapping unconditional header injection for slot "${a.slot}" between "${a.grantId}" (${a.host}) and "${b.grantId}" (${b.host}) (§6.1 Step 5, SCB-17)`,
-        ]);
+        if (a.slot === b.slot) {
+          return fail("scb_grant_conflict", [], [
+            `overlapping unconditional header injection for slot "${a.slot}" between "${a.grantId}" (${a.host}) and "${b.grantId}" (${b.host}) (§6.1 Step 5, SCB-17)`,
+          ]);
+        }
+        // Under first-match-wins NetworkPolicy evaluation, two unconditional
+        // rules targeting different slots can only coexist safely when they
+        // share the exact same host and are both unguarded (allowing them to
+        // merge into a single multi-header transform rule).
+        const canMergeSameHostUnguarded =
+          a.host === b.host && !a.hasAllowRules && !b.hasAllowRules;
+        if (!canMergeSameHostUnguarded) {
+          return fail("scb_grant_conflict", [], [
+            `overlapping unconditional rules for slots "${a.slot}" ("${a.grantId}" on ${a.host}) and "${b.slot}" ("${b.grantId}" on ${b.host}) cannot be lowered safely under first-match-wins evaluation without shadowing`,
+          ]);
+        }
       }
     }
   }
@@ -617,11 +631,8 @@ export function lowerScbGrantsToNetworkPolicy(
       ]);
     }
     if (typeof basePolicy === "object") {
-      const baseAllowedPatterns = Array.isArray(basePolicy.allow)
-        ? basePolicy.allow
-        : basePolicy.allow
-          ? Object.keys(basePolicy.allow)
-          : [];
+      const baseAllowMap = cloneBaseAllow(basePolicy);
+      const baseAllowedPatterns = Object.keys(baseAllowMap);
       const deniedHosts = [...boundHosts]
         .sort(asciiCompare)
         .filter(
@@ -635,12 +646,33 @@ export function lowerScbGrantsToNetworkPolicy(
           `basePolicy.allow does not permit bound host(s) [${deniedHosts.join(", ")}]; pass widenOuterPolicy: true to widen the outer allow-list (§3.1)`,
         ]);
       }
+
+      // Reject composition if a matching or covering basePolicy host defines
+      // existing non-response rules (transform/forwardURL) that would conflict
+      // with SCB rules under first-match-wins evaluation. Existing response
+      // (denial) rules are preserved ahead of SCB rules in Step 9.
+      for (const boundHost of [...boundHosts].sort(asciiCompare)) {
+        for (const outerKey of [...baseAllowedPatterns].sort(asciiCompare)) {
+          if (outerKey === boundHost || hostPatternCovers(outerKey, boundHost)) {
+            const existing = baseAllowMap[outerKey] ?? [];
+            const hasNonResponseRule = existing.some(
+              (rule) => !("response" in rule),
+            );
+            if (hasNonResponseRule) {
+              return fail("scb_grant_conflict", [], [
+                `basePolicy.allow["${outerKey}"] contains existing non-response rules that conflict with lowered SCB rules for "${boundHost}" under first-match-wins evaluation; pass widenOuterPolicy: true to override`,
+              ]);
+            }
+          }
+        }
+      }
     }
   }
 
   // Step 7: Lower grants into per-host rules, guestEnv, guestFiles, timers, and degradations.
   const hostMatchHeaderRules = new Map<string, NetworkPolicyRule[]>();
   const hostUnconditionalRules = new Map<string, NetworkPolicyRule[]>();
+  const hostMergedUnguardedHeaders = new Map<string, Map<string, string>>();
   const hostCrossHostMisboundRules = new Map<string, NetworkPolicyRule[]>();
   const hostWrongSlotMisboundRules = new Map<string, NetworkPolicyRule[]>();
 
@@ -964,9 +996,14 @@ export function lowerScbGrantsToNetworkPolicy(
             }
             const bucket = ensureHostBucket(hostUnconditionalRules, endpoint.host);
             if (allowRules.length === 0) {
-              bucket.push({
-                transform: [{ headers: { [outHeaderName]: outHeaderValue } }],
-              });
+              // Merge unguarded multi-slot headers on the same host into one
+              // transform rule so first-match-wins applies every bound header.
+              let hdrMap = hostMergedUnguardedHeaders.get(endpoint.host);
+              if (!hdrMap) {
+                hdrMap = new Map<string, string>();
+                hostMergedUnguardedHeaders.set(endpoint.host, hdrMap);
+              }
+              hdrMap.set(outHeaderName, outHeaderValue);
             } else {
               for (const rule of allowRules) {
                 const paths = rule.paths ?? ["/**"];
@@ -1064,6 +1101,17 @@ export function lowerScbGrantsToNetworkPolicy(
     }
   }
 
+  // Finalize merged unguarded unconditional header transforms per host.
+  for (const [host, hdrMap] of hostMergedUnguardedHeaders.entries()) {
+    const mergedHeaders: Record<string, string> = {};
+    for (const name of [...hdrMap.keys()].sort(asciiCompare)) {
+      mergedHeaders[name] = hdrMap.get(name)!;
+    }
+    ensureHostBucket(hostUnconditionalRules, host).push({
+      transform: [{ headers: mergedHeaders }],
+    });
+  }
+
   // Step 9: Compose final NetworkPolicy deterministically.
   const allLoweredHosts = new Set<string>([
     ...boundHosts,
@@ -1077,8 +1125,8 @@ export function lowerScbGrantsToNetworkPolicy(
   for (const host of [...allLoweredHosts].sort(asciiCompare)) {
     const combined: NetworkPolicyRule[] = [
       ...(hostCrossHostMisboundRules.get(host) ?? []),
-      ...(hostMatchHeaderRules.get(host) ?? []),
       ...(hostWrongSlotMisboundRules.get(host) ?? []),
+      ...(hostMatchHeaderRules.get(host) ?? []),
       ...(hostUnconditionalRules.get(host) ?? []),
     ];
     loweredHostRules[host] = combined;
@@ -1106,8 +1154,9 @@ export function lowerScbGrantsToNetworkPolicy(
     }
   } else {
     const baseAllow = cloneBaseAllow(basePolicy);
+    const baseAllowKeys = Object.keys(baseAllow).sort(asciiCompare);
     const mergedKeys = new Set<string>([
-      ...Object.keys(baseAllow),
+      ...baseAllowKeys,
       ...Object.keys(loweredHostRules),
     ]);
     const composedAllow: Record<string, NetworkPolicyRule[]> = {};
@@ -1119,7 +1168,38 @@ export function lowerScbGrantsToNetworkPolicy(
     for (const key of sortedKeys) {
       const scbRules = loweredHostRules[key] ?? [];
       const existingRules = baseAllow[key] ?? [];
-      composedAllow[key] = [...scbRules, ...existingRules];
+      if (scbRules.length === 0) {
+        composedAllow[key] = existingRules;
+      } else {
+        // Preserve existing basePolicy response (denial) rules — including
+        // denials inherited from covering wildcard entries — AHEAD of lowered
+        // SCB rules so credential attachment never bypasses outer L7 denials
+        // (SCB §3.1).
+        const outerResponseRules: NetworkPolicyRule[] = [];
+        const outerNonResponseRules: NetworkPolicyRule[] = [];
+        for (const rule of existingRules) {
+          if ("response" in rule) {
+            outerResponseRules.push(rule);
+          } else {
+            outerNonResponseRules.push(rule);
+          }
+        }
+        for (const outerKey of baseAllowKeys) {
+          if (outerKey === key || !hostPatternCovers(outerKey, key)) {
+            continue;
+          }
+          for (const rule of baseAllow[outerKey] ?? []) {
+            if ("response" in rule) {
+              outerResponseRules.push(rule);
+            }
+          }
+        }
+        composedAllow[key] = [
+          ...outerResponseRules,
+          ...scbRules,
+          ...outerNonResponseRules,
+        ];
+      }
     }
 
     const composed: NetworkPolicyObject = { allow: composedAllow };

@@ -90,6 +90,7 @@ Grants with `mode: "inject"`, port `443`, a single `authorization` or `header` p
 - Each `allow` rule lowers to `{ match: { method?, path? }, transform: [{ headers: { [name]: value } }] }`.
 - When `rules` is omitted or empty, a single unguarded `{ transform: [{ headers: { [name]: value } }] }` rule is emitted.
 - Overlapping `(host, header slot)` claims across grants (checked via `hostsOverlap`, e.g., `api.example.test` and `*.example.test` in `SCB-17`) fail closed with `scb_grant_conflict` unless their declared `methods` sets are disjoint.
+- Overlapping unconditional rules targeting *different* header slots merge into a single multi-header `transform` rule when they share the exact same host and are both unguarded; overlapping wildcard hosts or differing match predicates fail closed with `scb_grant_conflict` so first-match-wins evaluation never silently drops a credential.
 - Transport and lifecycle degradations (`SCB-07`, `SCB-08` when `expires_at !== null`, `SCB-09`, `SCB-10`, and `SCB-16` when `rules` is non-empty) are reported in `degradations[]`.
 
 ### 3.3 Opt-In Placeholder Lowering (`mode: "placeholder"`)
@@ -137,18 +138,19 @@ Because `NetworkPolicy` path matchers inspect raw request-target paths rather th
 
 For each host in `networkPolicy.allow`, rules are emitted in deterministic order:
 
-1. **Cross-host misbound `403` rules** (optional, `v5` + `match-headers` + `emitMisboundDenyRules: true`): for every placeholder bound to a different host, match known inspected headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, plus any declared custom header names) containing that placeholder and return `403 {"error":"scb_placeholder_misbound"}`.
-2. **Placeholder `match-headers` rules** (sorted by `grant_id`, credential, placement):
+1. **Outer `basePolicy` `response` (denial) rules** (including any `response` rules inherited from covering wildcard entries in `basePolicy.allow`), so lowered SCB rules never bypass outer L7 firewall denials (§3.1).
+2. **Cross-host misbound `403` rules** (optional, `v5` + `match-headers` + `emitMisboundDenyRules: true`): for every placeholder bound to a different host, match known inspected headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, plus any declared custom header names) containing that placeholder and return `403 {"error":"scb_placeholder_misbound"}`.
+3. **Wrong-slot misbound `403` rules** (optional, `v5` + `match-headers` + `emitMisboundDenyRules: true`): for placeholders authorized on this host, match any known inspected header outside that credential's declared slots and return `403 {"error":"scb_placeholder_misbound"}`. Placing these ahead of step 4 prevents a valid placeholder in `Authorization` from shadowing a wrong-slot replay in `X-API-Key` on the same request (§6.5 Step 3).
+4. **Placeholder `match-headers` rules** (sorted by `grant_id`, credential, placement):
    - If `nowMs >= Date.parse(expires_at)`: omit all secret `transform` rules; on `v5`, emit `403 {"error":"scb_grant_expired"}` matched on the placeholder header.
    - Otherwise:
      1. Leading `deny` rules -> `response: { statusCode: 403, contentType: "application/json", body: '{"error":"scb_endpoint_denied"}' }` scoped to `[headerMatcher]` plus rule `method` and `path`.
      2. `allow` rules -> `transform: [{ headers }]` scoped to `[headerMatcher]` plus rule `method` and `path` (or unguarded by path/method if `allowRules` is empty per §6.4).
      3. Trailing placeholder catch-all (`v5` only, when `allowRules.length > 0`) -> `response: { statusCode: 403, contentType: "application/json", body: '{"error":"scb_endpoint_denied"}' }` matched on `[headerMatcher]`.
-3. **Wrong-slot misbound `403` rules** (optional, `v5` + `match-headers` + `emitMisboundDenyRules: true`): for placeholders authorized on this host, match any known inspected header outside that credential's declared slots and return `403 {"error":"scb_placeholder_misbound"}`.
-4. **Unconditional `inject` / `ambient` `transform` rules** (sorted by `grant_id`).
-5. **Pre-existing `basePolicy` rules** for that host, if any.
+5. **Unconditional `inject` / `ambient` `transform` rules** (sorted by `grant_id`, with unguarded multi-slot headers on the same host merged into one `transform` rule).
+6. **Pre-existing non-response `basePolicy` rules** for that host, if `widenOuterPolicy: true` permitted overriding them.
 
-Unauthenticated requests carry no placeholder, so they skip steps 1–3 and fall through to the outer firewall policy (`SCB-15`).
+Unauthenticated requests carry no placeholder, so they skip steps 2–4 and fall through to the outer firewall policy (`SCB-15`).
 
 ### 4.4 Lifecycle Timers (`SCB-08`, `SCB-09`, `SCB-10`)
 
@@ -165,7 +167,7 @@ SCB §3.1 prohibits attaching a credential grant from silently widening an outer
 | `undefined` | Emits `{ allow: loweredHostRules }`. | Same. |
 | `"allow-all"` | Emits `{ allow: { "*": [], ...loweredHostRules } }` (or `"allow-all"` if `grants` is empty), preserving general egress alongside per-host rules. | Same. |
 | `"deny-all"` | Fails closed (`scb_grant_conflict`) if any bound host exists (returns `"deny-all"` if `grants` is empty). | Emits `{ allow: loweredHostRules }`. |
-| `{ allow, subnets }` | Verifies every bound host is covered by an existing pattern in `basePolicy.allow` (`*`, exact match, or covering wildcard via `hostPatternCovers`). Fails closed (`scb_grant_conflict`) if any bound host is uncovered; otherwise merges SCB rules ahead of existing rules and preserves `subnets`. | Adds uncovered bound hosts to `allow`, merges SCB rules ahead of existing rules, and preserves `subnets`. |
+| `{ allow, subnets }` | Verifies every bound host is covered by an existing pattern in `basePolicy.allow` (`*`, exact match, or covering wildcard via `hostPatternCovers`) and fails closed (`scb_grant_conflict`) if any bound host is uncovered or if a matching/covering host carries existing non-response (`transform`/`forwardURL`) rules. Preserves existing `response` (denial) rules (including from covering wildcards) ahead of lowered SCB rules and preserves `subnets`. | Adds uncovered bound hosts to `allow`, preserves existing `response` rules ahead of lowered SCB rules, keeps existing non-response rules after SCB rules, and preserves `subnets`. |
 
 ---
 

@@ -54,6 +54,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck vercel-sandbox-adapter
+        working-directory: .
+        run: ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.json --noEmit
+
+      - name: Test vercel-sandbox-adapter
+        working-directory: packages/vercel-sandbox-adapter
+        run: node --test test/*.test.mjs
+
       - name: Format check
         run: pnpm format:check
 

@@ -20,7 +20,9 @@ use:
 ## Repository layout
 
 - [`spec/sandbox-credential-binding-v0.1.md`](spec/sandbox-credential-binding-v0.1.md) — Normative v0.1 draft specification.
+- [`rfcs/`](rfcs/) — Design RFCs (including [RFC 0001: Vercel Sandbox `NetworkPolicy` lowering](rfcs/0001-vercel-sandbox-lowering.md)).
 - [`conformance/v0.1/`](conformance/v0.1/) — Declarative JSON conformance vectors (`SCB-01.json`–`SCB-21.json`).
+- [`packages/vercel-sandbox-adapter/`](packages/vercel-sandbox-adapter/) — Zero-dependency TypeScript lowering adapter from SCB v0.1 grants to `@vercel/sandbox` `NetworkPolicy`.
 - [`site/`](site/) — Documentation website (Next.js + Geistdocs/Fumadocs).
 - [`locald.toml`](locald.toml) — Optional local dev preview configuration (`https://scb.localhost`).
 

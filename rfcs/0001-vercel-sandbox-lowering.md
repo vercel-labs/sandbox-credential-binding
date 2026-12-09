@@ -1,0 +1,222 @@
+# RFC 0001: Lowering SCB v0.1 Grants to Vercel Sandbox `NetworkPolicy`
+
+- **Status:** Stage 0 (Draft)
+- **Date:** 2026-12-09
+- **Spec Version:** SCB `0.1-draft`
+- **Target API:** `@vercel/sandbox@5.1.0` `NetworkPolicy` (with `@vercel/sandbox@2.2.1` and `transform-only` fallbacks)
+- **Reference Package:** [`packages/vercel-sandbox-adapter/`](../packages/vercel-sandbox-adapter/)
+
+---
+
+## 1. Problem Statement
+
+A control plane running sandboxes across both local microVMs (such as `local-sandbox-scb`, which implements `scb.core` natively) and hosted Vercel Sandboxes needs to express credential access once using SCB v0.1 Profiles and Resolved Proxy Grants.
+
+Vercel Sandbox enforces egress policy outside the guest VM through declarative `NetworkPolicy` rules (`Sandbox.create({ networkPolicy })` and `sandbox.updateNetworkPolicy(networkPolicy)`). Those rules inspect headers, methods, and paths and apply header transforms or synthetic HTTP responses, but they are not a full `scb.core` proxy. Treating a `NetworkPolicy` as equivalent to `scb.core` would silently drop security invariants (such as Basic auth username preservation, path canonicalization, and mid-connection TTL cutoffs); refusing to share Profiles would force control planes to maintain two separate credential schemas.
+
+This RFC specifies a deterministic lowering adapter from SCB v0.1 Resolved Proxy Grants to Vercel Sandbox `NetworkPolicy` that:
+
+1. Fails closed (`scb_unsupported`) by default for `mode: "placeholder"` and always fails closed for placements and ports that `NetworkPolicy` cannot express.
+2. Provides explicit opt-in lowering strategies (`match-headers` and `ambient`) for `mode: "placeholder"` that record every degraded SCB conformance invariant in a machine-readable `degradations[]` report.
+3. Preserves SCB §3.1 separation between credential authorization and outer network firewalling, and SCB §8.2 secret-free diagnostics.
+
+---
+
+## 2. Target Matrix
+
+The lowering adapter targets three proxy tiers with structural parity against `@vercel/sandbox@5.1.0` types:
+
+```ts
+type NetworkTransformer = { headers?: Record<string, string> };
+type NetworkPolicyMatcher = { exact?: string } | { startsWith?: string } | { regex?: string };
+type NetworkPolicyKeyValueMatcher = { key?: NetworkPolicyMatcher; value?: NetworkPolicyMatcher };
+type NetworkPolicyMatch = {
+  path?: NetworkPolicyMatcher;
+  method?: string[];
+  queryString?: NetworkPolicyKeyValueMatcher[];
+  headers?: NetworkPolicyKeyValueMatcher[];
+};
+type NetworkPolicyResponse = {
+  statusCode: number;
+  headers?: Record<string, string>;
+  body?: string;
+  contentType?: string;
+};
+type NetworkPolicyRule = { match?: NetworkPolicyMatch } & (
+  | { transform: NetworkTransformer[] }
+  | { forwardURL: string }
+  | { response: NetworkPolicyResponse }
+);
+type NetworkPolicy =
+  | "allow-all"
+  | "deny-all"
+  | {
+      allow?: string[] | Record<string, NetworkPolicyRule[]>;
+      subnets?: { allow?: string[]; deny?: string[] };
+    };
+```
+
+Regular expressions in `NetworkPolicyMatcher.regex` use RE2 (no lookahead, lookbehind, or backreferences). Rules in `allow[host]` evaluate first-match-wins in declaration order on `v5`.
+
+| Target | Package Baseline | `match.headers` | `response` Rules | First-Match `deny` Lowering | Supported `placeholderStrategy` |
+| --- | --- | --- | --- | --- | --- |
+| `vercel-sandbox-v5` (default) | `@vercel/sandbox@5.1.0` | Yes | Yes | Yes (in `match-headers` mode) | `fail-closed`, `match-headers`, `ambient` |
+| `vercel-sandbox-v2` | `@vercel/sandbox@2.2.1` | Yes | No | No (`scb_unsupported`) | `fail-closed`, `match-headers`, `ambient` |
+| `transform-only` | Generic header-transform proxy | No | No | No (`scb_unsupported`) | `fail-closed`, `ambient` |
+
+---
+
+## 3. Mapping Classification
+
+### 3.1 Always Fail-Closed (`scb_unsupported`)
+
+Regardless of target or `placeholderStrategy`, the adapter rejects any grant requiring mechanics that static `NetworkPolicy` header transforms cannot implement:
+
+| Grant Feature | Missing Capability | Reason |
+| --- | --- | --- |
+| `authorization_basic_password` (`SCB-02`, `SCB-15`) | `scb.core` | Static `transform.headers` cannot Base64-decode `Authorization: Basic`, split on the first `:`, preserve the guest-supplied username, and re-encode `<user>:<secret>`. |
+| `authorization_basic_username` (`SCB-18`) | `scb.basic_username` | Same limitation for preserving the guest-supplied password in `<secret>:<pass>`. |
+| `query` placement (`SCB-19`) | `scb.query` | `NetworkTransformer` modifies HTTP headers only, not URL query parameters. |
+| `path_template` placement (`SCB-20`) | `scb.path_template` | `NetworkTransformer` cannot rewrite URL path segments. |
+| `aws_sigv4` placement (`SCB-21`) | `scb.aws_sigv4` | Declarative rules cannot hash request payloads or compute AWS SigV4 HMAC signatures. |
+| Non-443 endpoint `port` | `scb.core` | `NetworkPolicy.allow` keys are DNS host patterns bound to HTTPS port 443, not `(host, port)` tuples. |
+| `deny` rules on `vercel-sandbox-v2` or `transform-only` | `scb.l7_rules` | Targets without `response` rules cannot return `403 scb_endpoint_denied` on denied paths. |
+| `deny` rules in `mode: "inject"` or `placeholderStrategy: "ambient"` | `scb.l7_rules` | Without a placeholder header selector, emitting a `403` `response` rule would reject unauthenticated requests to the same host and violate `SCB-15` orthogonality. |
+
+### 3.2 Direct Lowering (`mode: "inject"`)
+
+Grants with `mode: "inject"`, port `443`, a single `authorization` or `header` placement, and no `deny` rules lower under all three targets and all three placeholder strategies (including the default `fail-closed`):
+
+- Each `allow` rule lowers to `{ match: { method?, path? }, transform: [{ headers: { [name]: value } }] }`.
+- When `rules` is omitted or empty, a single unguarded `{ transform: [{ headers: { [name]: value } }] }` rule is emitted.
+- Overlapping `(host, header slot)` claims across grants (checked via `hostsOverlap`, e.g., `api.example.test` and `*.example.test` in `SCB-17`) fail closed with `scb_grant_conflict` unless their declared `methods` sets are disjoint.
+- Transport and lifecycle degradations (`SCB-07`, `SCB-08` when `expires_at !== null`, `SCB-09`, `SCB-10`, and `SCB-16` when `rules` is non-empty) are reported in `degradations[]`.
+
+### 3.3 Opt-In Placeholder Lowering (`mode: "placeholder"`)
+
+| Strategy | Behavior | Preserved Invariants | Degraded Invariants |
+| --- | --- | --- | --- |
+| `fail-closed` (default) | Rejects `mode: "placeholder"` with `scb_unsupported` (`["scb.core"]`). | All (no degraded policy emitted). | None. |
+| `match-headers` (`v5`, `v2`) | Matches the declared header slot and placeholder value via `match.headers` and rewrites the header via `transform.headers`. Populates `guestEnv` and `guestFiles` with placeholders only. | `SCB-11` (no body scanning), `SCB-14` (multi-grant dispatch on one host), `SCB-15` unauthenticated passthrough (and on `v5`, `deny`-before-`allow` `403 scb_endpoint_denied` for header/bearer placements). | `SCB-04`, `SCB-05` (partial if `emitMisboundDenyRules: true` on `v5`), `SCB-06`, `SCB-07`, `SCB-08`, `SCB-09`, `SCB-10`, `SCB-12`; `SCB-16` when `rules` is present; `SCB-15` catch-all `403` on `v2` when `allow` rules exist. Note also that `SCB-01` matches lowercase `bearer` but `transform.headers` normalizes the outbound scheme to `Bearer`. |
+| `ambient` (`v5`, `v2`, `transform-only`) | Lowers to unconditional `transform.headers` (same as `inject`), exports dummy placeholders in `guestEnv`/`guestFiles`, and rejects overlapping `(host, slot)` with `scb_grant_conflict`. | `SCB-11` (no body scanning). | All `match-headers` degradations plus `SCB-14` (no multi-grant dispatch on one host/slot) and `SCB-15` (unauthenticated requests are stamped with credentials). |
+
+---
+
+## 4. `match.headers`, Path Globs, and `response` Lowering Semantics
+
+### 4.1 Header Matchers
+
+HTTP header names are matched case-insensitively using RE2 scoped case-insensitive groups (`(?i:...)`), which are valid in both RE2 and ES2025 `RegExp`:
+
+- **`authorization` placement** (`{ kind: "authorization", scheme }`):
+  - `key: { regex: "^(?i:authorization)$" }`
+  - `value: { regex: "^(?i:<escaped-scheme>) <escaped-placeholder>$" }`
+  - The scheme is matched case-insensitively while the placeholder remains case-sensitive.
+  - Outbound `transform.headers` sets `Authorization` to `"Bearer <secret>"` when `scheme` is `"bearer"` (case-insensitive) and `"<scheme> <secret>"` otherwise (§4.3.1).
+- **`header` placement** (`{ kind: "header", name, prefix }`):
+  - `key: { regex: "^(?i:<escaped-name>)$" }`
+  - `value: { exact: "<prefix><placeholder>" }`
+  - Outbound `transform.headers` sets `[name]` to `"<prefix><secret>"`.
+
+### 4.2 Path Glob Compilation (`compilePathGlobToRe2`)
+
+SCB v0.1 `path-glob` patterns (§4.1, §6.4) compile to anchored RE2 regular expressions without lookahead or backreferences:
+
+- `/` compiles to `^/$`.
+- `/**` compiles to `^/.*$` (and is omitted from `NetworkPolicyMatch.path` when redundant).
+- Literal segments with no `*` escape all RE2 metacharacters; a path with no wildcards uses `{ exact: glob }` in `NetworkPolicyMatch.path`.
+- A `*`-only segment compiles to `[^/]+` (one non-empty segment); a partial wildcard segment like `item-*.json` compiles `*` to `[^/]*`.
+- Adjacent `**` segments collapse to one `**`:
+  - Leading `/**/<rest>` compiles to `^/(?:[^/]+/)*<rest>$`.
+  - Trailing `<prefix>/**` compiles to `^<prefix>(?:/.*)?$` (matching `/v1`, `/v1/`, and `/v1/a/b`, and rejecting `/v10/items`).
+  - Interior `<prefix>/**/<rest>` compiles to `^<prefix>/(?:[^/]+/)*<rest>$`.
+
+Because `NetworkPolicy` path matchers inspect raw request-target paths rather than running SCB §6.3 canonicalization (`remove_dot_segments`, `%2e%2e` decoding, and `400 scb_malformed_path` on `%2f` or `\`), any lowered endpoint with non-empty `rules` always emits an `SCB-16` high-severity degradation.
+
+### 4.3 Per-Host Rule Ordering (First-Match-Wins on `v5`)
+
+For each host in `networkPolicy.allow`, rules are emitted in deterministic order:
+
+1. **Cross-host misbound `403` rules** (optional, `v5` + `match-headers` + `emitMisboundDenyRules: true`): for every placeholder bound to a different host, match known inspected headers (`authorization`, `proxy-authorization`, `x-api-key`, `api-key`, plus any declared custom header names) containing that placeholder and return `403 {"error":"scb_placeholder_misbound"}`.
+2. **Placeholder `match-headers` rules** (sorted by `grant_id`, credential, placement):
+   - If `nowMs >= Date.parse(expires_at)`: omit all secret `transform` rules; on `v5`, emit `403 {"error":"scb_grant_expired"}` matched on the placeholder header.
+   - Otherwise:
+     1. Leading `deny` rules -> `response: { statusCode: 403, contentType: "application/json", body: '{"error":"scb_endpoint_denied"}' }` scoped to `[headerMatcher]` plus rule `method` and `path`.
+     2. `allow` rules -> `transform: [{ headers }]` scoped to `[headerMatcher]` plus rule `method` and `path` (or unguarded by path/method if `allowRules` is empty per §6.4).
+     3. Trailing placeholder catch-all (`v5` only, when `allowRules.length > 0`) -> `response: { statusCode: 403, contentType: "application/json", body: '{"error":"scb_endpoint_denied"}' }` matched on `[headerMatcher]`.
+3. **Wrong-slot misbound `403` rules** (optional, `v5` + `match-headers` + `emitMisboundDenyRules: true`): for placeholders authorized on this host, match any known inspected header outside that credential's declared slots and return `403 {"error":"scb_placeholder_misbound"}`.
+4. **Unconditional `inject` / `ambient` `transform` rules** (sorted by `grant_id`).
+5. **Pre-existing `basePolicy` rules** for that host, if any.
+
+Unauthenticated requests carry no placeholder, so they skip steps 1–3 and fall through to the outer firewall policy (`SCB-15`).
+
+### 4.4 Lifecycle Timers (`SCB-08`, `SCB-09`, `SCB-10`)
+
+Every grant with a non-null `expires_at` produces an entry in `timers[]` (`{ grantId, expiresAt, expiresAtMs, ttlMs, expired }`). The host control plane schedules re-lowering and calls `sandbox.updateNetworkPolicy(...)` on expiry, revocation, or token rotation. When re-lowered at `nowMs >= expiresAtMs`, the adapter omits the expired secret completely and (on `v5` `match-headers`) installs a `403 scb_grant_expired` rule in its place.
+
+---
+
+## 5. Outer Firewall Composition (§3.1)
+
+SCB §3.1 prohibits attaching a credential grant from silently widening an outer deny-all or allow-list firewall. The adapter enforces this through `options.basePolicy` and `options.widenOuterPolicy` (default `false`):
+
+| `basePolicy` | `widenOuterPolicy: false` (default) | `widenOuterPolicy: true` |
+| --- | --- | --- |
+| `undefined` | Emits `{ allow: loweredHostRules }`. | Same. |
+| `"allow-all"` | Emits `{ allow: { "*": [], ...loweredHostRules } }` (or `"allow-all"` if `grants` is empty), preserving general egress alongside per-host rules. | Same. |
+| `"deny-all"` | Fails closed (`scb_grant_conflict`) if any bound host exists (returns `"deny-all"` if `grants` is empty). | Emits `{ allow: loweredHostRules }`. |
+| `{ allow, subnets }` | Verifies every bound host is covered by an existing pattern in `basePolicy.allow` (`*`, exact match, or covering wildcard via `hostPatternCovers`). Fails closed (`scb_grant_conflict`) if any bound host is uncovered; otherwise merges SCB rules ahead of existing rules and preserves `subnets`. | Adds uncovered bound hosts to `allow`, merges SCB rules ahead of existing rules, and preserves `subnets`. |
+
+---
+
+## 6. Validation and Secret-Free Diagnostics (§8.2)
+
+Before lowering, `validateScbGrant` enforces SCB v0.1 schema and binding rules:
+
+- Rejects unknown keys that do not start with `x-` (§4).
+- Rejects `secret.kind === "ref"` in Resolved Proxy Grants (`scb_invalid_grant`, §4.4.2, `SCB-13`).
+- Rejects CR, LF, and NUL bytes in header secrets (§5.2, §6.1).
+- Rejects framing and hop-by-hop headers (`host`, `content-length`, `transfer-encoding`, `connection`, `keep-alive`, `proxy-connection`, `te`, `trailer`, `upgrade`, `authorization`, `proxy-authorization`, and HTTP/2 `:` pseudo-headers, §4.3.3).
+- Rejects invalid host wildcards (`*`, `*.com`, uppercase, trailing dot, IP wildcards, §4.1) and invalid `path-glob` syntax.
+- Rejects `mode: "inject"` grants with more than one placement or non-injectable placement kinds (§6.1 Step 5).
+- Rejects grants omitting the `expires_at` key, and rejects `expires_at: null` unless `allowNonExpiring: true` (§4.4.1).
+- Rejects `files[].path` containing NUL bytes or `..` segments (§5.3).
+- Rejects duplicate `grant_id`, duplicate `placeholder`, colliding `env[]` names, colliding `files[].path`, and overlapping unconditional `(host, header slot)` bindings with `scb_grant_conflict`.
+
+Per §8.2, raw secret values and `secret.uri` strings never appear in `reasons`, `degradations`, `timers`, `guestEnv`, `guestFiles`, `grants`, or `match`/`response` entries of `networkPolicy`. Secret bytes exist solely in `transform[].headers` inside `networkPolicy`.
+
+---
+
+## 7. Conformance Verification Across All 21 Vectors
+
+The companion test suite ([`packages/vercel-sandbox-adapter/test/conformance.test.mjs`](../packages/vercel-sandbox-adapter/test/conformance.test.mjs)) loads all 21 JSON fixtures from [`conformance/v0.1/`](../conformance/v0.1/) (`SCB-01.json` through `SCB-21.json`), materializes `expires_at_offset_sec` relative to a fixed test clock, and verifies every `(strategy, target)` cell plus zero secret leakage:
+
+| Vector | Primary Feature | `fail-closed` (all targets) | `match-headers` (`v5`) | `match-headers` (`v2`) | `match-headers` (`transform-only`) | `ambient` (all targets) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `SCB-01` | `authorization(bearer)` | `scb_unsupported` (`scb.core`) | Lowered (`match.headers`) | Lowered (`match.headers`) | `scb_unsupported` (`scb.core`) | Lowered (ambient) |
+| `SCB-02` | `authorization_basic_password` | `scb_unsupported` (`scb.core`) | `scb_unsupported` (`scb.core`) | `scb_unsupported` (`scb.core`) | `scb_unsupported` (`scb.core`) | `scb_unsupported` (`scb.core`) |
+| `SCB-03` | `header` + `prefix` | `scb_unsupported` (`scb.core`) | Lowered (`match.headers`) | Lowered (`match.headers`) | `scb_unsupported` (`scb.core`) | Lowered (ambient) |
+| `SCB-04` | Cross-host probe (2 hosts) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-04`; optional `403` on bound host) | Lowered (degraded `SCB-04`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-04`) |
+| `SCB-05` | Wrong placement slot | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-05`; optional `403` on known headers) | Lowered (degraded `SCB-05`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-05`) |
+| `SCB-06` | Plaintext HTTP refusal | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-06`) | Lowered (degraded `SCB-06`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-06`) |
+| `SCB-07` | SNI vs. `Host` mismatch | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-07`) | Lowered (degraded `SCB-07`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-07`) |
+| `SCB-08` | Keep-alive TTL expiry | `scb_unsupported` (`scb.core`) | Lowered (`timers` + degraded `SCB-08`; post-expiry `403`) | Lowered (`timers` + degraded `SCB-08`) | `scb_unsupported` (`scb.core`) | Lowered (`timers` + degraded `SCB-08`) |
+| `SCB-09` | Explicit revocation | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-09`) | Lowered (degraded `SCB-09`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-09`) |
+| `SCB-10` | In-place rotation | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-10`; re-lower rotates secret) | Lowered (degraded `SCB-10`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-10`) |
+| `SCB-11` | Placeholder in JSON body | `scb_unsupported` (`scb.core`) | Lowered (`SCB-11` preserved) | Lowered (`SCB-11` preserved) | `scb_unsupported` (`scb.core`) | Lowered (`SCB-11` preserved) |
+| `SCB-12` | Duplicate `Authorization` | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-12`) | Lowered (degraded `SCB-12`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-12`) |
+| `SCB-13` | `ref` + `path_template` admission | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.path_template`) | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.path_template`) | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.core`, `scb.path_template`) | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.path_template`) |
+| `SCB-14` | Multi-grant dispatch on same host | `scb_unsupported` (`scb.core`) | Lowered (`SCB-14` preserved) | Lowered (`SCB-14` preserved) | `scb_unsupported` (`scb.core`) | `scb_grant_conflict` |
+| `SCB-15` | Basic auth + `allow`/`deny` rules | `scb_unsupported` (`scb.core`; +`scb.l7_rules` on v2/transform-only) | `scb_unsupported` (`scb.core`) | `scb_unsupported` (`scb.core`, `scb.l7_rules`) | `scb_unsupported` (`scb.core`, `scb.l7_rules`) | `scb_unsupported` (`scb.core`, `scb.l7_rules`) |
+| `SCB-16` | Bearer + `allow`/`deny` + traversal | `scb_unsupported` (`scb.core`; +`scb.l7_rules` on v2/transform-only) | Lowered (leading `deny` `403`, `allow` transform, catch-all `403`; degraded `SCB-16`) | `scb_unsupported` (`scb.l7_rules`) | `scb_unsupported` (`scb.core`, `scb.l7_rules`) | `scb_unsupported` (`scb.l7_rules`) |
+| `SCB-17` | `inject` + overlapping wildcard conflict | Step 0: Lowered; Step 1: `scb_grant_conflict` | Step 0: Lowered; Step 1: `scb_grant_conflict` | Step 0: Lowered; Step 1: `scb_grant_conflict` | Step 0: Lowered; Step 1: `scb_grant_conflict` | Step 0: Lowered; Step 1: `scb_grant_conflict` |
+| `SCB-18` | `authorization_basic_username` | `scb_unsupported` (`scb.core`, `scb.basic_username`) | `scb_unsupported` (`scb.basic_username`) | `scb_unsupported` (`scb.basic_username`) | `scb_unsupported` (`scb.core`, `scb.basic_username`) | `scb_unsupported` (`scb.basic_username`) |
+| `SCB-19` | `query` placement | `scb_unsupported` (`scb.core`, `scb.query`) | `scb_unsupported` (`scb.query`) | `scb_unsupported` (`scb.query`) | `scb_unsupported` (`scb.core`, `scb.query`) | `scb_unsupported` (`scb.query`) |
+| `SCB-20` | `path_template` admission stub | `scb_unsupported` (`scb.core`, `scb.path_template`) | `scb_unsupported` (`scb.path_template`) | `scb_unsupported` (`scb.path_template`) | `scb_unsupported` (`scb.core`, `scb.path_template`) | `scb_unsupported` (`scb.path_template`) |
+| `SCB-21` | `aws_sigv4` admission stub | `scb_unsupported` (`scb.core`, `scb.aws_sigv4`) | `scb_unsupported` (`scb.aws_sigv4`) | `scb_unsupported` (`scb.aws_sigv4`) | `scb_unsupported` (`scb.core`, `scb.aws_sigv4`) | `scb_unsupported` (`scb.aws_sigv4`) |
+
+---
+
+## 8. Migration Path to Native `scb.core`
+
+When a hosted sandbox proxy adds native `scb.core` grant admission, the control plane replaces the lowering adapter call with direct Resolved Proxy Grant submission. Profiles, guest placeholder environment variables, and templated guest files remain unchanged, and the degraded invariants listed in Section 7 close without touching workload configuration.

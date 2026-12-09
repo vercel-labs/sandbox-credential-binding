@@ -1,0 +1,862 @@
+import { isValidHostPattern, isValidPathGlob } from "./glob.ts";
+import type {
+  ScbBindingEntry,
+  ScbCapability,
+  ScbCredentialDeclaration,
+  ScbEndpointDeclaration,
+  ScbGrant,
+  ScbGrantMode,
+  ScbHttpRule,
+  ScbPlacement,
+  ScbProfile,
+  ValidateGrantOptions,
+  ValidateGrantResult,
+} from "./types.ts";
+
+const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const PROFILE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const PLACEHOLDER_PREFIX_RE = /^[A-Za-z0-9_-]{1,32}$/;
+const PLACEHOLDER_VALUE_RE = /^[A-Za-z0-9_-]{23,160}$/;
+const HTTP_METHOD_RE = /^[A-Z0-9_-]+$/;
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const HEADER_UNSAFE_RE = /[\r\n\0]/;
+const RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
+
+const FORBIDDEN_HEADER_NAMES = new Set([
+  "host",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "upgrade",
+  "authorization",
+  "proxy-authorization",
+]);
+
+const GRANT_KEYS = new Set([
+  "spec_version",
+  "grant_id",
+  "profile",
+  "mode",
+  "expires_at",
+  "bindings",
+]);
+
+const PROFILE_KEYS = new Set([
+  "spec_version",
+  "id",
+  "display_name",
+  "description",
+  "credentials",
+  "endpoints",
+]);
+
+const CREDENTIAL_KEYS = new Set([
+  "id",
+  "env",
+  "placeholder_prefix",
+  "files",
+  "placements",
+  "required",
+]);
+
+const FILE_KEYS = new Set(["path", "content", "mode"]);
+const ENDPOINT_KEYS = new Set(["host", "port", "credentials", "rules"]);
+const RULE_KEYS = new Set(["action", "methods", "paths"]);
+const BINDING_KEYS = new Set(["placeholder", "secret"]);
+const INLINE_SECRET_KEYS = new Set(["kind", "value"]);
+const REF_SECRET_KEYS = new Set(["kind", "uri"]);
+
+const PLACEMENT_KEYS: Record<ScbPlacement["kind"], Set<string>> = {
+  authorization: new Set(["kind", "scheme"]),
+  authorization_basic_password: new Set(["kind"]),
+  header: new Set(["kind", "name", "prefix"]),
+  authorization_basic_username: new Set(["kind"]),
+  query: new Set(["kind", "param"]),
+  path_template: new Set(["kind", "pattern"]),
+  aws_sigv4: new Set(["kind", "service", "region"]),
+};
+
+const CAPABILITY_ORDER: ScbCapability[] = [
+  "scb.core",
+  "scb.l7_rules",
+  "scb.inject",
+  "scb.basic_username",
+  "scb.query",
+  "scb.path_template",
+  "scb.aws_sigv4",
+];
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value)
+  );
+}
+
+function checkUnknownKeys(
+  obj: Record<string, unknown>,
+  allowed: Set<string>,
+  path: string,
+  reasons: string[],
+): void {
+  for (const key of Object.keys(obj)) {
+    if (!allowed.has(key) && !key.startsWith("x-")) {
+      reasons.push(`${path}: unknown non-extension key "${key}"`);
+    }
+  }
+}
+
+export function isValidRfc3339Timestamp(value: string): boolean {
+  const match = RFC3339_RE.exec(value);
+  if (!match) {
+    return false;
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const offsetHour = match[8] !== undefined ? Number(match[8]) : 0;
+  const offsetMinute = match[9] !== undefined ? Number(match[9]) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 60 ||
+    offsetHour > 23 ||
+    offsetMinute > 59
+  ) {
+    return false;
+  }
+
+  // Verify calendar date (reject e.g. 2026-02-31).
+  const check = new Date(Date.UTC(year, month - 1, day));
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day
+  ) {
+    return false;
+  }
+
+  return Number.isFinite(Date.parse(value));
+}
+
+export function isValidPlaceholderValue(
+  value: string,
+  expectedPrefix?: string,
+): boolean {
+  if (!PLACEHOLDER_VALUE_RE.test(value)) {
+    return false;
+  }
+  if (expectedPrefix !== undefined) {
+    if (!value.startsWith(expectedPrefix)) {
+      return false;
+    }
+    const bodyLen = value.length - expectedPrefix.length;
+    return bodyLen >= 22 && bodyLen <= 128;
+  }
+  return true;
+}
+
+export function isValidGuestFilePath(filePath: string): boolean {
+  if (typeof filePath !== "string" || filePath.length === 0) {
+    return false;
+  }
+  if (filePath.includes("\0")) {
+    return false;
+  }
+  const segments = filePath.split(/[\\/]/);
+  return !segments.some((seg) => seg === "..");
+}
+
+function canonicalPlacementKey(placement: ScbPlacement): string {
+  switch (placement.kind) {
+    case "authorization":
+      return `authorization:${placement.scheme.toLowerCase()}`;
+    case "authorization_basic_password":
+      return "authorization_basic_password";
+    case "authorization_basic_username":
+      return "authorization_basic_username";
+    case "header":
+      return `header:${placement.name.toLowerCase()}:${placement.prefix ?? ""}`;
+    case "query":
+      return `query:${placement.param}`;
+    case "path_template":
+      return `path_template:${placement.pattern}`;
+    case "aws_sigv4":
+      return `aws_sigv4:${placement.service}:${placement.region}`;
+  }
+}
+
+export function isHeaderBasedPlacement(placement: ScbPlacement): boolean {
+  return (
+    placement.kind === "authorization" ||
+    placement.kind === "header" ||
+    placement.kind === "authorization_basic_password" ||
+    placement.kind === "authorization_basic_username"
+  );
+}
+
+export function sortCapabilities(caps: Iterable<ScbCapability>): ScbCapability[] {
+  const unique = new Set(caps);
+  return CAPABILITY_ORDER.filter((cap) => unique.has(cap));
+}
+
+export function computeRequiredCapabilities(grant: ScbGrant): ScbCapability[] {
+  const caps = new Set<ScbCapability>(["scb.core"]);
+  if (grant.mode === "inject") {
+    caps.add("scb.inject");
+  }
+  for (const endpoint of grant.profile.endpoints) {
+    if (endpoint.rules && endpoint.rules.length > 0) {
+      caps.add("scb.l7_rules");
+    }
+  }
+  for (const cred of grant.profile.credentials) {
+    for (const placement of cred.placements) {
+      switch (placement.kind) {
+        case "authorization_basic_username":
+          caps.add("scb.basic_username");
+          break;
+        case "query":
+          caps.add("scb.query");
+          break;
+        case "path_template":
+          caps.add("scb.path_template");
+          break;
+        case "aws_sigv4":
+          caps.add("scb.aws_sigv4");
+          break;
+        case "authorization":
+        case "authorization_basic_password":
+        case "header":
+          break;
+      }
+    }
+  }
+  return sortCapabilities(caps);
+}
+
+function validatePlacement(
+  raw: unknown,
+  path: string,
+  reasons: string[],
+): ScbPlacement | null {
+  if (!isPlainObject(raw)) {
+    reasons.push(`${path}: placement must be an object`);
+    return null;
+  }
+  const kind = raw.kind;
+  if (
+    typeof kind !== "string" ||
+    !Object.prototype.hasOwnProperty.call(PLACEMENT_KEYS, kind)
+  ) {
+    reasons.push(`${path}.kind: unsupported or missing placement kind`);
+    return null;
+  }
+
+  const typedKind = kind as ScbPlacement["kind"];
+  checkUnknownKeys(raw, PLACEMENT_KEYS[typedKind], path, reasons);
+
+  switch (typedKind) {
+    case "authorization": {
+      if (typeof raw.scheme !== "string" || !HTTP_TOKEN_RE.test(raw.scheme)) {
+        reasons.push(`${path}.scheme: must be a valid RFC 9110 scheme token`);
+        return null;
+      }
+      const lower = raw.scheme.toLowerCase();
+      if (lower === "basic") {
+        reasons.push(
+          `${path}.scheme: "basic" is forbidden in authorization placement; use authorization_basic_password or authorization_basic_username`,
+        );
+        return null;
+      }
+      if (lower === "aws4-hmac-sha256") {
+        reasons.push(
+          `${path}.scheme: "aws4-hmac-sha256" is forbidden in authorization placement; use aws_sigv4`,
+        );
+        return null;
+      }
+      return raw as ScbPlacement;
+    }
+    case "authorization_basic_password":
+    case "authorization_basic_username":
+      return raw as ScbPlacement;
+    case "header": {
+      if (typeof raw.name !== "string" || raw.name.length === 0) {
+        reasons.push(`${path}.name: must be a non-empty HTTP header name`);
+        return null;
+      }
+      if (raw.name.startsWith(":") || !HTTP_TOKEN_RE.test(raw.name)) {
+        reasons.push(
+          `${path}.name: "${raw.name}" is not a valid RFC 9110 header field name`,
+        );
+        return null;
+      }
+      if (FORBIDDEN_HEADER_NAMES.has(raw.name.toLowerCase())) {
+        reasons.push(
+          `${path}.name: header "${raw.name}" is forbidden by SCB §4.3.3`,
+        );
+        return null;
+      }
+      if (raw.prefix !== undefined) {
+        if (typeof raw.prefix !== "string" || HEADER_UNSAFE_RE.test(raw.prefix)) {
+          reasons.push(
+            `${path}.prefix: must be a string without CR, LF, or NUL bytes`,
+          );
+          return null;
+        }
+      }
+      return raw as ScbPlacement;
+    }
+    case "query": {
+      if (typeof raw.param !== "string" || raw.param.length === 0) {
+        reasons.push(`${path}.param: must be a non-empty query parameter name`);
+        return null;
+      }
+      return raw as ScbPlacement;
+    }
+    case "path_template": {
+      if (typeof raw.pattern !== "string") {
+        reasons.push(`${path}.pattern: must be a string`);
+        return null;
+      }
+      const token = "{credential}";
+      const firstIdx = raw.pattern.indexOf(token);
+      if (firstIdx === -1 || raw.pattern.indexOf(token, firstIdx + 1) !== -1) {
+        reasons.push(
+          `${path}.pattern: must contain exactly one "{credential}" token`,
+        );
+        return null;
+      }
+      const substituted = raw.pattern.replace(token, "credential");
+      if (!isValidPathGlob(substituted)) {
+        reasons.push(`${path}.pattern: invalid path-glob syntax`);
+        return null;
+      }
+      return raw as ScbPlacement;
+    }
+    case "aws_sigv4": {
+      if (typeof raw.service !== "string" || raw.service.length === 0) {
+        reasons.push(`${path}.service: must be a non-empty string`);
+        return null;
+      }
+      if (typeof raw.region !== "string" || raw.region.length === 0) {
+        reasons.push(`${path}.region: must be a non-empty string`);
+        return null;
+      }
+      return raw as ScbPlacement;
+    }
+  }
+}
+
+function validateCredential(
+  raw: unknown,
+  path: string,
+  mode: ScbGrantMode,
+  reasons: string[],
+): ScbCredentialDeclaration | null {
+  if (!isPlainObject(raw)) {
+    reasons.push(`${path}: credential declaration must be an object`);
+    return null;
+  }
+  checkUnknownKeys(raw, CREDENTIAL_KEYS, path, reasons);
+
+  if (typeof raw.id !== "string" || !IDENTIFIER_RE.test(raw.id)) {
+    reasons.push(`${path}.id: must match SCB identifier grammar`);
+  }
+
+  if (raw.env !== undefined) {
+    if (!Array.isArray(raw.env) || raw.env.length === 0) {
+      reasons.push(`${path}.env: must be a non-empty array of POSIX env names`);
+    } else {
+      const seenEnv = new Set<string>();
+      for (let i = 0; i < raw.env.length; i += 1) {
+        const name = raw.env[i];
+        if (typeof name !== "string" || !ENV_NAME_RE.test(name)) {
+          reasons.push(`${path}.env[${i}]: invalid POSIX environment variable name`);
+        } else if (seenEnv.has(name)) {
+          reasons.push(`${path}.env[${i}]: duplicate environment variable "${name}"`);
+        } else {
+          seenEnv.add(name);
+        }
+      }
+    }
+  }
+
+  if (raw.placeholder_prefix !== undefined) {
+    if (
+      typeof raw.placeholder_prefix !== "string" ||
+      !PLACEHOLDER_PREFIX_RE.test(raw.placeholder_prefix)
+    ) {
+      reasons.push(
+        `${path}.placeholder_prefix: must match placeholder-prefix grammar (1..32 ASCII alphanumeric/_/-)`,
+      );
+    }
+  }
+
+  if (raw.files !== undefined) {
+    if (!Array.isArray(raw.files)) {
+      reasons.push(`${path}.files: must be an array`);
+    } else {
+      for (let i = 0; i < raw.files.length; i += 1) {
+        const file = raw.files[i];
+        const filePath = `${path}.files[${i}]`;
+        if (!isPlainObject(file)) {
+          reasons.push(`${filePath}: file template must be an object`);
+          continue;
+        }
+        checkUnknownKeys(file, FILE_KEYS, filePath, reasons);
+        if (typeof file.path !== "string" || !isValidGuestFilePath(file.path)) {
+          reasons.push(
+            `${filePath}.path: must be a non-empty path without NUL bytes or ".." traversal segments`,
+          );
+        }
+        if (typeof file.content !== "string") {
+          reasons.push(`${filePath}.content: must be a string`);
+        }
+        if (file.mode !== undefined) {
+          if (
+            typeof file.mode !== "number" ||
+            !Number.isInteger(file.mode) ||
+            file.mode < 0 ||
+            file.mode > 0o7777
+          ) {
+            reasons.push(`${filePath}.mode: must be an integer file mode (0..0o7777)`);
+          }
+        }
+      }
+    }
+  }
+
+  if (raw.required !== undefined && typeof raw.required !== "boolean") {
+    reasons.push(`${path}.required: must be a boolean`);
+  }
+
+  if (!Array.isArray(raw.placements) || raw.placements.length === 0) {
+    reasons.push(`${path}.placements: must be a non-empty array`);
+  } else {
+    const seenPlacements = new Set<string>();
+    const validPlacements: ScbPlacement[] = [];
+    for (let i = 0; i < raw.placements.length; i += 1) {
+      const p = validatePlacement(raw.placements[i], `${path}.placements[${i}]`, reasons);
+      if (p) {
+        const key = canonicalPlacementKey(p);
+        if (seenPlacements.has(key)) {
+          reasons.push(`${path}.placements[${i}]: duplicate placement definition`);
+        } else {
+          seenPlacements.add(key);
+          validPlacements.push(p);
+        }
+      }
+    }
+
+    if (mode === "inject") {
+      if (raw.placements.length !== 1) {
+        reasons.push(
+          `${path}.placements: mode "inject" requires exactly one placement per credential (§6.1 Step 5)`,
+        );
+      } else if (validPlacements.length === 1) {
+        const only = validPlacements[0]!;
+        if (
+          only.kind !== "authorization" &&
+          only.kind !== "header" &&
+          only.kind !== "query"
+        ) {
+          reasons.push(
+            `${path}.placements[0]: placement kind "${only.kind}" is not valid in mode "inject" (§6.1 Step 5)`,
+          );
+        }
+      }
+    }
+  }
+
+  return raw as ScbCredentialDeclaration;
+}
+
+function validateRule(
+  raw: unknown,
+  path: string,
+  reasons: string[],
+): ScbHttpRule | null {
+  if (!isPlainObject(raw)) {
+    reasons.push(`${path}: rule must be an object`);
+    return null;
+  }
+  checkUnknownKeys(raw, RULE_KEYS, path, reasons);
+
+  if (raw.action !== undefined && raw.action !== "allow" && raw.action !== "deny") {
+    reasons.push(`${path}.action: must be "allow" or "deny"`);
+  }
+
+  if (raw.methods !== undefined) {
+    if (!Array.isArray(raw.methods) || raw.methods.length === 0) {
+      reasons.push(`${path}.methods: must be a non-empty array of uppercase HTTP methods`);
+    } else {
+      for (let i = 0; i < raw.methods.length; i += 1) {
+        const method = raw.methods[i];
+        if (typeof method !== "string" || !HTTP_METHOD_RE.test(method)) {
+          reasons.push(`${path}.methods[${i}]: invalid uppercase HTTP method`);
+        }
+      }
+    }
+  }
+
+  if (raw.paths !== undefined) {
+    if (!Array.isArray(raw.paths) || raw.paths.length === 0) {
+      reasons.push(`${path}.paths: must be a non-empty array of SCB path-globs`);
+    } else {
+      for (let i = 0; i < raw.paths.length; i += 1) {
+        const pattern = raw.paths[i];
+        if (typeof pattern !== "string" || !isValidPathGlob(pattern)) {
+          reasons.push(`${path}.paths[${i}]: invalid SCB path-glob`);
+        }
+      }
+    }
+  }
+
+  return raw as ScbHttpRule;
+}
+
+function validateEndpoint(
+  raw: unknown,
+  path: string,
+  credentialIds: Set<string>,
+  reasons: string[],
+): ScbEndpointDeclaration | null {
+  if (!isPlainObject(raw)) {
+    reasons.push(`${path}: endpoint must be an object`);
+    return null;
+  }
+  checkUnknownKeys(raw, ENDPOINT_KEYS, path, reasons);
+
+  if (typeof raw.host !== "string" || !isValidHostPattern(raw.host)) {
+    reasons.push(
+      `${path}.host: invalid SCB host-pattern (must be lowercase DNS host or *.label.label wildcard without trailing dot)`,
+    );
+  }
+
+  if (raw.port !== undefined) {
+    if (
+      typeof raw.port !== "number" ||
+      !Number.isInteger(raw.port) ||
+      raw.port < 1 ||
+      raw.port > 65535
+    ) {
+      reasons.push(`${path}.port: must be an integer in 1..65535`);
+    }
+  }
+
+  if (raw.credentials !== undefined) {
+    if (!Array.isArray(raw.credentials) || raw.credentials.length === 0) {
+      reasons.push(`${path}.credentials: must be a non-empty array of credential IDs`);
+    } else {
+      for (let i = 0; i < raw.credentials.length; i += 1) {
+        const cid = raw.credentials[i];
+        if (typeof cid !== "string" || !credentialIds.has(cid)) {
+          reasons.push(
+            `${path}.credentials[${i}]: references unknown credential id`,
+          );
+        }
+      }
+    }
+  }
+
+  if (raw.rules !== undefined) {
+    if (!Array.isArray(raw.rules)) {
+      reasons.push(`${path}.rules: must be an array`);
+    } else {
+      for (let i = 0; i < raw.rules.length; i += 1) {
+        validateRule(raw.rules[i], `${path}.rules[${i}]`, reasons);
+      }
+    }
+  }
+
+  return raw as ScbEndpointDeclaration;
+}
+
+/**
+ * Validates a single SCB v0.1 Resolved Proxy Grant (spec §4.2, §4.3, §4.4, §5.3, §6.1).
+ * Never includes secret bytes or external secret URIs in returned `reasons`.
+ */
+export function validateScbGrant(
+  input: unknown,
+  options: ValidateGrantOptions = {},
+): ValidateGrantResult {
+  const reasons: string[] = [];
+  const allowNonExpiring = options.allowNonExpiring ?? false;
+  const requirePlaceholders = options.requirePlaceholders ?? false;
+
+  if (!isPlainObject(input)) {
+    return {
+      ok: false,
+      error: "scb_invalid_grant",
+      reasons: ["grant must be a JSON object"],
+    };
+  }
+
+  checkUnknownKeys(input, GRANT_KEYS, "grant", reasons);
+
+  if (input.spec_version !== "0.1") {
+    reasons.push('grant.spec_version: must equal "0.1"');
+  }
+
+  if (typeof input.grant_id !== "string" || !IDENTIFIER_RE.test(input.grant_id)) {
+    reasons.push("grant.grant_id: must match SCB identifier grammar");
+  }
+
+  let mode: ScbGrantMode = "placeholder";
+  if (input.mode !== undefined) {
+    if (input.mode !== "placeholder" && input.mode !== "inject") {
+      reasons.push('grant.mode: must be "placeholder" or "inject"');
+    } else {
+      mode = input.mode;
+    }
+  }
+
+  // §4.4.1: Omitting expires_at key MUST be rejected.
+  if (!Object.prototype.hasOwnProperty.call(input, "expires_at")) {
+    reasons.push("grant.expires_at: required key is missing (§4.4.1)");
+  } else if (input.expires_at === null) {
+    if (!allowNonExpiring) {
+      reasons.push(
+        "grant.expires_at: null is rejected unless allowNonExpiring is enabled (§4.4.1)",
+      );
+    }
+  } else if (
+    typeof input.expires_at !== "string" ||
+    !isValidRfc3339Timestamp(input.expires_at)
+  ) {
+    reasons.push(
+      "grant.expires_at: must be an RFC 3339 timestamp with explicit UTC/offset or null",
+    );
+  }
+
+  // Profile validation (§4.2) — Resolved Proxy Grant requires inline Profile object.
+  const credMap = new Map<string, ScbCredentialDeclaration>();
+  if (!isPlainObject(input.profile)) {
+    reasons.push(
+      "grant.profile: Resolved Proxy Grant must contain an inline Profile object (§4.4.1)",
+    );
+  } else {
+    const profile = input.profile;
+    checkUnknownKeys(profile, PROFILE_KEYS, "grant.profile", reasons);
+
+    if (profile.spec_version !== "0.1") {
+      reasons.push('grant.profile.spec_version: must equal "0.1"');
+    }
+    if (typeof profile.id !== "string" || !PROFILE_ID_RE.test(profile.id)) {
+      reasons.push("grant.profile.id: must match SCB profile-id grammar");
+    }
+    if (
+      profile.display_name !== undefined &&
+      typeof profile.display_name !== "string"
+    ) {
+      reasons.push("grant.profile.display_name: must be a string");
+    }
+    if (
+      profile.description !== undefined &&
+      typeof profile.description !== "string"
+    ) {
+      reasons.push("grant.profile.description: must be a string");
+    }
+
+    if (!Array.isArray(profile.credentials) || profile.credentials.length === 0) {
+      reasons.push("grant.profile.credentials: must be a non-empty array");
+    } else {
+      for (let i = 0; i < profile.credentials.length; i += 1) {
+        const cred = validateCredential(
+          profile.credentials[i],
+          `grant.profile.credentials[${i}]`,
+          mode,
+          reasons,
+        );
+        if (cred && typeof cred.id === "string") {
+          if (credMap.has(cred.id)) {
+            reasons.push(
+              `grant.profile.credentials[${i}].id: duplicate credential id "${cred.id}"`,
+            );
+          } else {
+            credMap.set(cred.id, cred);
+          }
+        }
+      }
+    }
+
+    const credIds = new Set(credMap.keys());
+    if (!Array.isArray(profile.endpoints) || profile.endpoints.length === 0) {
+      reasons.push("grant.profile.endpoints: must be a non-empty array");
+    } else {
+      for (let i = 0; i < profile.endpoints.length; i += 1) {
+        validateEndpoint(
+          profile.endpoints[i],
+          `grant.profile.endpoints[${i}]`,
+          credIds,
+          reasons,
+        );
+      }
+    }
+  }
+
+  // Bindings validation (§4.4.1, §4.4.2, §6.1 Step 4).
+  if (!isPlainObject(input.bindings)) {
+    reasons.push("grant.bindings: must be an object mapping credential_id to binding");
+  } else {
+    const bindings = input.bindings;
+    const seenPlaceholders = new Set<string>();
+
+    for (const credId of Object.keys(bindings)) {
+      if (!credMap.has(credId)) {
+        reasons.push(
+          `grant.bindings.${credId}: unknown credential_id not declared in profile.credentials`,
+        );
+        continue;
+      }
+
+      const cred = credMap.get(credId)!;
+      const binding = bindings[credId];
+      const bPath = `grant.bindings.${credId}`;
+
+      if (!isPlainObject(binding)) {
+        reasons.push(`${bPath}: binding entry must be an object`);
+        continue;
+      }
+      checkUnknownKeys(binding, BINDING_KEYS, bPath, reasons);
+
+      // Placeholder checks
+      if (mode === "inject") {
+        if (binding.placeholder !== undefined) {
+          reasons.push(
+            `${bPath}.placeholder: must be omitted when mode is "inject" (§4.4.2)`,
+          );
+        }
+      } else {
+        if (binding.placeholder === undefined) {
+          if (requirePlaceholders) {
+            reasons.push(
+              `${bPath}.placeholder: required in Resolved Proxy Grant for mode "placeholder"`,
+            );
+          }
+        } else if (typeof binding.placeholder !== "string") {
+          reasons.push(`${bPath}.placeholder: must be a string`);
+        } else if (
+          !isValidPlaceholderValue(binding.placeholder, cred.placeholder_prefix)
+        ) {
+          reasons.push(
+            `${bPath}.placeholder: must satisfy SCB placeholder-value grammar (§4.1, §5.1)`,
+          );
+        } else if (seenPlaceholders.has(binding.placeholder)) {
+          reasons.push(
+            `${bPath}.placeholder: duplicate placeholder within grant`,
+          );
+        } else {
+          seenPlaceholders.add(binding.placeholder);
+        }
+      }
+
+      // Secret descriptor checks (NEVER include secret.value or secret.uri in reasons)
+      const secret = binding.secret;
+      if (!isPlainObject(secret)) {
+        reasons.push(`${bPath}.secret: must be an object`);
+        continue;
+      }
+      if (secret.kind === "ref") {
+        checkUnknownKeys(secret, REF_SECRET_KEYS, `${bPath}.secret`, reasons);
+        reasons.push(
+          `${bPath}.secret: unresolved secret.kind "ref" is forbidden in Resolved Proxy Grants (§4.4.2, SCB-13)`,
+        );
+        continue;
+      }
+      if (secret.kind !== "inline") {
+        reasons.push(`${bPath}.secret.kind: must be "inline"`);
+        continue;
+      }
+      checkUnknownKeys(secret, INLINE_SECRET_KEYS, `${bPath}.secret`, reasons);
+      if (typeof secret.value !== "string" || secret.value.length === 0) {
+        reasons.push(`${bPath}.secret.value: must be a non-empty string`);
+        continue;
+      }
+
+      const hasHeaderPlacement =
+        Array.isArray(cred.placements) &&
+        cred.placements.some((p) => isPlainObject(p) && isHeaderBasedPlacement(p as ScbPlacement));
+      if (hasHeaderPlacement && HEADER_UNSAFE_RE.test(secret.value)) {
+        reasons.push(
+          `${bPath}.secret.value: must not contain CR, LF, or NUL bytes for header-based placements (§5.2, §6.1)`,
+        );
+      }
+    }
+
+    // Check every required credential has a binding.
+    for (const [credId, cred] of credMap.entries()) {
+      const isRequired = cred.required !== false;
+      if (isRequired && !Object.prototype.hasOwnProperty.call(bindings, credId)) {
+        reasons.push(
+          `grant.bindings: missing required credential binding "${credId}"`,
+        );
+      }
+    }
+  }
+
+  if (reasons.length > 0) {
+    return {
+      ok: false,
+      error: "scb_invalid_grant",
+      reasons,
+    };
+  }
+
+  const grant = input as unknown as ScbGrant;
+  // Re-verify intra-grant env / file collisions cleanly.
+  const seenEnv = new Set<string>();
+  const seenFilePaths = new Set<string>();
+  for (const cred of grant.profile.credentials) {
+    if (mode === "placeholder" && cred.env) {
+      for (const envName of cred.env) {
+        if (seenEnv.has(envName)) {
+          return {
+            ok: false,
+            error: "scb_grant_conflict",
+            reasons: [
+              `grant "${grant.grant_id}": colliding environment variable "${envName}" across credentials (§5.3)`,
+            ],
+          };
+        }
+        seenEnv.add(envName);
+      }
+    }
+    if (mode === "placeholder" && cred.files) {
+      for (const file of cred.files) {
+        if (seenFilePaths.has(file.path)) {
+          return {
+            ok: false,
+            error: "scb_grant_conflict",
+            reasons: [
+              `grant "${grant.grant_id}": colliding file template path "${file.path}" across credentials`,
+            ],
+          };
+        }
+        seenFilePaths.add(file.path);
+      }
+    }
+  }
+
+  return {
+    ok: true,
+    grant,
+    required_capabilities: computeRequiredCapabilities(grant),
+  };
+}

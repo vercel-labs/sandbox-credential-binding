@@ -3,9 +3,9 @@ title: Overview
 description: Why Sandbox Credential Binding exists, what it specifies, and what it leaves out.
 ---
 
-MicroVMs, containers, and hosted sandboxes keep untrusted code off the host OS, but the agents, build pipelines, and CLIs running inside them still need access to GitHub, package registries, model gateways, and internal APIs.
+MicroVMs, containers, and hosted sandboxes keep code off the host OS, but autonomous agents, build pipelines, and CLIs running inside them still need access to GitHub, package registries, model gateways, and internal APIs.
 
-Putting real API keys or OAuth tokens into environment variables (`GITHUB_TOKEN`, `OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`) undermines that isolation as soon as untrusted code, prompt injection, or a compromised dependency runs. Any process in the guest can read `/proc/self/environ`, print the token into logs, freeze it into a VM snapshot, or send it somewhere else for replay.
+Putting real API keys or OAuth tokens into environment variables (`GITHUB_TOKEN`, `OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`) undermines that boundary even when no attacker is involved: a long-running agent can take irreversible write actions outside its intended scope, print a token into logs, freeze it into a VM snapshot, or break mid-session when a short-lived OAuth token expires—and if prompt injection or a compromised dependency does run, any process in the guest can read `/proc/self/environ` and exfiltrate the raw secret.
 
 <ProblemDiagram />
 

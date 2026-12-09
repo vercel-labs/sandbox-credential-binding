@@ -48,7 +48,7 @@ const leakCases: LeakCase[] = [
     guestBarToday: "ghp_live_9xK2mN8pQ4rT7vW1…",
     guestBarTodayNote: "Readable by all guest code",
     guestBarScb: "scb_ph_v1_7f3c9a2e1b8d4056…",
-    guestBarScbNote: "128-bit placeholder; inert outside proxy",
+    guestBarScbNote: "128-bit placeholder; unrecognized outside proxy",
     hostBarToday: "(blind TCP / NAT)",
     hostBarTodayNote: "Cannot separate API calls from exfil",
     hostBarScb: "ghp_live_9xK2mN8pQ4rT7vW1…",
@@ -97,7 +97,7 @@ const leakCases: LeakCase[] = [
     guestBarToday: "~/.npmrc -> npm_live_4a8F1c9E2d…",
     guestBarTodayNote: "Real registry token written into disk & memory snapshots",
     guestBarScb: "~/.npmrc -> scb_ph_v1_81c0f2a9…",
-    guestBarScbNote: "Templated by host runtime (files[]); zero secrets on disk",
+    guestBarScbNote: "Templated by host runtime (files[]); no secrets on disk",
     hostBarToday: "(no external grant store)",
     hostBarTodayNote: "Forked VMs silently inherit every credential on disk",
     hostBarScb: "Empty active_grants on restore",
@@ -122,7 +122,7 @@ const leakCases: LeakCase[] = [
       { label: "Guest disk / RAM", value: "~/.npmrc -> _authToken=scb_ph_v1_81c0f2a9…" },
       {
         label: "Snapshot blob",
-        value: "Contains only inert placeholders, never real tokens",
+        value: "Contains only placeholders, never real tokens",
         safe: true,
       },
       {

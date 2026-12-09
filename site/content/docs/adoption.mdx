@@ -56,7 +56,7 @@ Enforce at the container or network layer that direct outbound port 80/443 egres
 
 ### 3. Hosted cloud sandboxes & programmable proxies
 
-Hosted sandboxes and programmable egress proxies—such as [Vercel Sandbox's firewall](https://vercel.com/docs/vercel-sandbox/concepts/firewall) (`networkPolicy.allow` entries combining `match` and `transform.headers`), Envoy `ext_authz` filters, or custom `mitmproxy` addons—already terminate egress traffic outside the guest. In SCB terms, declarative header-transform firewalls implement the equivalent of **`scb.inject` + L7 path/method matching**.
+Hosted sandboxes and programmable egress proxies—such as [Vercel Sandbox's firewall](https://vercel.com/docs/sandbox/concepts/firewall) (`networkPolicy.allow` entries combining `match` and `transform.headers`), Envoy `ext_authz` filters, or custom `mitmproxy` addons—already terminate egress traffic outside the guest. In SCB terms, declarative header-transform firewalls implement the equivalent of **`scb.inject` + L7 path/method matching**.
 
 A control plane targeting _both_ native SCB runtimes (`local-sandbox-scb`) and header-transform proxies like Vercel Sandbox's `networkPolicy` does not need two separate credential models:
 

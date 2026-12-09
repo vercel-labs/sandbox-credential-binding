@@ -202,14 +202,14 @@ const HomePage = async () => {
           <div className="flex items-center justify-between border-b border-gray-alpha-400 bg-gray-alpha-100 px-4 py-2.5">
             <span className="inline-flex items-center gap-2 text-[11px] font-medium tracking-wider text-gray-1000 uppercase">
               <span className="size-1.5 bg-green-700" />
-              Spec Dossier
+              SCB v0.1
             </span>
             <Link
               className="inline-flex items-center gap-1 text-[11px] text-gray-900 transition-colors hover:text-gray-1000"
               href={path("/docs/spec-v0.1")}
               prefetch={true}
             >
-              Draft v0.1 · MIT
+              Draft · MIT
               <ArrowUpRight className="size-3" />
             </Link>
           </div>

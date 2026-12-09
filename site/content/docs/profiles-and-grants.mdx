@@ -3,7 +3,7 @@ title: Profiles & Grants
 description: Placement quick-reference, Authoring vs. Resolved Grants, L7 allow/deny rules, and OAuth rotation mechanics.
 ---
 
-SCB separates a **Credential Profile** (zero-secret, shareable, committable to git) from a **two-layer Credential Grant**:
+SCB separates a **Credential Profile** (secret-free JSON you can commit to git) from a **two-layer Credential Grant**:
 
 1. **Authoring Grant (Host-facing):** Binds a profile (by registered `profile-id` or inline object) to secret material (`ref` URI or `inline` value) plus an explicit `expires_at` timestamp.
 2. **Resolved Proxy Grant (Proxy-facing):** Produced by the trusted host runtime after resolving external secret references and minting ≥128-bit placeholders (**22 unpadded base64url chars** or **32 lowercase hex chars**, spec §5.1). Only self-contained in-memory grants ever reach the egress proxy.

@@ -21,7 +21,7 @@ SCB has one guest-side prerequisite: the runtime installs an **ephemeral, per-sa
 
 The per-sandbox CA private key stays outside guest memory and disk, and the ephemeral CA certificate MUST NEVER be installed into the developer's host OS trust store (spec §9.5).
 
-Because TLS is terminated _only_ for hosts with active grants, certificate pinning on unrelated hosts stays intact. If a bound upstream itself requires client-side certificate pinning or mTLS from inside the guest, TLS-terminating substitution cannot inspect that connection. And even if guest code bypasses `HTTPS_PROXY` and dials an upstream API directly, it only holds an opaque placeholder—upstream authentication fails without exposing the real credential.
+Because TLS is terminated _only_ for hosts with active or tombstoned grants, certificate pinning on unrelated hosts stays intact. If a bound upstream itself requires client-side certificate pinning or mTLS from inside the guest, TLS-terminating substitution cannot inspect that connection. And even if guest code bypasses `HTTPS_PROXY` and dials an upstream API directly, it only holds an opaque placeholder—upstream authentication fails without exposing the real credential.
 
 If a guest SDK validates key prefixes locally before dialing, set `placeholder_prefix` (for example `sk_test_scb_`) instead of imitating real vendor prefixes like `ghp_` or `AKIA` that trigger secret scanners and push protection (spec §9.7).
 

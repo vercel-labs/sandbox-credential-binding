@@ -333,7 +333,7 @@ const scenarios: Scenario[] = [
     statusText: "Forbidden",
     errorCode: "scb_plaintext_refused",
     invariant:
-      "Plaintext HTTP destinations are unrepresentable in SCB profiles; downgrade attempts always fail closed.",
+      "SCB only substitutes credentials over HTTPS; sending a known placeholder over plaintext HTTP always fails closed.",
   },
   {
     id: "SCB-07",
@@ -688,8 +688,8 @@ export const WireInspector = () => {
                   <span>UPSTREAM RECEIVED: 0 BYTES</span>
                 </div>
                 <p className="mt-1.5 font-sans text-xs text-gray-900">
-                  Request is never forwarded upstream. The proxy returns a synthetic error directly
-                  to the guest:
+                  The proxy does not forward the request upstream and returns an error directly to
+                  the guest:
                 </p>
               </div>
               <pre className="scb-no-scrollbar mt-3 overflow-x-auto border border-gray-alpha-300 bg-background-100 p-2.5 text-[11px] leading-4 text-gray-1000">

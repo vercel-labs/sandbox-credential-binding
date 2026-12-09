@@ -23,7 +23,7 @@ Each JSON file in `conformance/v0.1/` is self-contained and uses the following t
 - **Top-level fields:**
   - `id`, `name`, `required_capabilities`: Vector metadata and capabilities required for the positive path.
   - `policy_mode` / `allowed_hosts` _(optional, e.g. `SCB-15`)_: Configures the mock outer network policy to verify orthogonality.
-  - `grants`: Initial Resolved Proxy Grants admitted before step 1, using `expires_at_offset_sec` relative to the harness's deterministic clock so vectors stay evergreen.
+  - `grants`: Initial Resolved Proxy Grants admitted before step 1, using `expires_at_offset_sec` relative to the harness's deterministic clock so vectors do not expire over time.
   - `expect_admission_error` _(optional, e.g. `SCB-13`, `SCB-20`, `SCB-21`)_: Expected `code` (and optional `missing_capabilities`) asserted when initial grant admission must fail closed.
 - **`steps` array actions:**
   - `request`: Sends an HTTP or HTTPS request with `scheme`, `host`, `method`, `target`, optional `sni` (required for `https`, omitted for plaintext steps like `SCB-06`), `headers` (or `multi_headers` entries with `name` and `value` for duplicate headers in `SCB-12`), optional `body`, and optional `conn_id` + `keep_alive` (for reused sockets in `SCB-08`–`SCB-10`). Assertions live under `expect` (`client_status`, `error_code`—verified against the JSON response body `{"error": "<code>"}` per spec §8.1—`upstream_received`, `upstream_headers`, `upstream_target`, `upstream_body`) or as a step-level `expect_connection_closed` boolean (`SCB-09`).

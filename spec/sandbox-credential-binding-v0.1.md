@@ -251,7 +251,7 @@ Two architectural separations are load-bearing:
 
 A conformant implementation provides four guarantees:
 
-1. **Zero secret residency inside the sandbox.** Real secret bytes never enter
+1. **No secret residency inside the sandbox.** Real secret bytes never enter
    sandbox environment variables, guest filesystems, process command lines,
    guest RAM, or saved VM/disk snapshots. Even full root compromise inside the
    sandbox yields only placeholders.
@@ -262,7 +262,7 @@ A conformant implementation provides four guarantees:
 3. **Selective-interception safety.** Because placeholders are randomly
    generated and meaningful only to the issuing sandbox's egress proxy,
    presenting a placeholder to an uninspected TLS-passthrough host discloses
-   zero secret material. Proxies therefore do not need to break certificate
+   no secret material. Proxies therefore do not need to break certificate
    pinning on unrelated hosts to preserve secret confidentiality.
 4. **Hard temporal and operational bounds.** Expiration (`expires_at`) and
    revocation are enforced on the trusted proxy for every individual HTTP
@@ -1027,7 +1027,7 @@ and rules**, a new `secret.value`, and/or a new `expires_at`:
 Sandboxes that support process-level pause/resume or cloning (such as VM memory
 snapshots or container checkpoint/restore) work with SCB under three rules:
 
-1. **Zero secrets in snapshots:** Because resolved secrets exist only in proxy
+1. **No secrets in snapshots:** Because resolved secrets exist only in proxy
    memory outside the sandbox, saving a sandbox disk or RAM snapshot never
    captures real credentials.
 2. **Fail-closed restore and fork:** A newly restored or forked sandbox MUST
@@ -1145,7 +1145,7 @@ print shell transcripts, or quote documentation containing a placeholder prefix
 inside JSON prompts sent to LLM inference APIs, causing permanent session
 deadlocks (`403` on every subsequent turn). Because an SCB proxy never
 substitutes secrets inside request bodies by default, a placeholder string in a
-body carries zero secret value; prohibiting default body scanning eliminates
+body carries no secret value; prohibiting default body scanning eliminates
 false-positive lockouts without weakening confidentiality.
 
 ### 9.7 Custom Prefixes and Scanners

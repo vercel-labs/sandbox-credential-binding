@@ -22,7 +22,7 @@ const lanes = [
   {
     num: "LANE 03",
     host: "pypi.org:443 / drop.attacker.test:443",
-    classification: "Unbound host (no active SCB grant)",
+    classification: "Unbound host (no active or tombstoned grant)",
     proxyAction: "Opaque TLS passthrough (no MITM)",
     resultBadge: "Encrypted TCP tunnel",
     tone: "neutral" as const,

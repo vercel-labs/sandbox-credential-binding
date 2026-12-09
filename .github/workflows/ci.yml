@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: CI
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Validate conformance fixtures
+        working-directory: .
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const dir = "conformance/v0.1";
+            const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+            if (files.length === 0) throw new Error("No conformance fixtures found");
+            for (const f of files) {
+              const data = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+              if (!data.id) throw new Error(`Missing id in ${f}`);
+            }
+            console.log(`Validated ${files.length} conformance fixtures.`);
+          '
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Format check
+        run: pnpm format:check
+
+      - name: Typecheck
+        run: pnpm check:tsc
+
+      - name: Lint
+        run: pnpm lint
+
+      - name: Build
+        run: pnpm build

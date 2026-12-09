@@ -33,9 +33,9 @@ if (!result.ok) {
 }
 
 // Pass result.networkPolicy to Sandbox.create({ networkPolicy }) or
-// sandbox.updateNetworkPolicy(result.networkPolicy), export result.guestEnv
-// and result.guestFiles into the sandbox, and schedule re-lowering on
-// result.timers.
+// sandbox.update({ networkPolicy: result.networkPolicy }), export
+// result.guestEnv and result.guestFiles into the sandbox, and schedule
+// re-lowering on result.timers.
 ```
 
 ## Testing

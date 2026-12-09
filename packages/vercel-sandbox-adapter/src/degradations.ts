@@ -70,7 +70,7 @@ export function collectDegradations(
         severity: "high",
         grantId,
         message:
-          "TTL cutoff relies on host control-plane timers calling updateNetworkPolicy; mid-connection per-request expiry on open keep-alive sockets is not guaranteed natively.",
+          "TTL cutoff relies on host control-plane timers calling sandbox.update({ networkPolicy }); policy updates apply to new connections only and do not expire already-open keep-alive sockets.",
       });
     }
     record(map, {
@@ -177,7 +177,7 @@ export function collectDegradations(
           severity: "high",
           grantId,
           message:
-            "NetworkPolicy path matchers evaluate raw paths and do not guarantee SCB §6.3 canonicalization (dot-segment removal, %2e%2e decoding, or %2f/backslash 400 scb_malformed_path rejection).",
+            "NetworkPolicy path matchers do not perform full SCB §6.3 canonicalization (%2e%2e decoding and 400 scb_malformed_path rejection on %2f or backslashes).",
         });
       }
       if (

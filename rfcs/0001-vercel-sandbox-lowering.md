@@ -1,6 +1,6 @@
 # RFC 0001: Lowering SCB v0.1 Grants to Vercel Sandbox `NetworkPolicy`
 
-- **Status:** Stage 0 (Draft)
+- **Status:** Stage 2 (Draft Design)
 - **Date:** 2026-12-09
 - **Spec Version:** SCB `0.1-draft`
 - **Target API:** `@vercel/sandbox@5.1.0` `NetworkPolicy` (with `@vercel/sandbox@2.2.1` and `transform-only` fallbacks)
@@ -10,19 +10,141 @@
 
 ## 1. Problem Statement
 
-A control plane running sandboxes across both local microVMs (such as `local-sandbox-scb`, which implements `scb.core` natively) and hosted Vercel Sandboxes needs to express credential access once using SCB v0.1 Profiles and Resolved Proxy Grants.
+A control plane running sandboxes across both local microVMs (such as `local-sandbox-scb`, which implements `scb.core` natively) and hosted Vercel Sandboxes needs to describe credential access once using SCB v0.1 Profiles and Resolved Proxy Grants.
 
-Vercel Sandbox enforces egress policy outside the guest VM through declarative `NetworkPolicy` rules (`Sandbox.create({ networkPolicy })` and `sandbox.updateNetworkPolicy(networkPolicy)`). Those rules inspect headers, methods, and paths and apply header transforms or synthetic HTTP responses, but they are not a full `scb.core` proxy. Treating a `NetworkPolicy` as equivalent to `scb.core` would silently drop security invariants (such as Basic auth username preservation, path canonicalization, and mid-connection TTL cutoffs); refusing to share Profiles would force control planes to maintain two separate credential schemas.
+Vercel Sandbox enforces egress policy outside the guest VM through declarative `NetworkPolicy` rules (`Sandbox.create({ networkPolicy })` and `sandbox.update({ networkPolicy })`). On `@vercel/sandbox@5.1.0`, those rules inspect headers, methods, and paths and apply header transforms or synthetic HTTP responses, which covers more of SCB than static header transforms alone—but they are still not a full `scb.core` proxy. Treating `NetworkPolicy` as equivalent to `scb.core` would quietly drop security invariants (such as Basic auth username preservation, full RFC 3986 path canonicalization, and mid-connection keep-alive expiry); refusing to share Profiles would force control planes to maintain two separate credential schemas.
 
-This RFC specifies a deterministic lowering adapter from SCB v0.1 Resolved Proxy Grants to Vercel Sandbox `NetworkPolicy` that:
+This RFC specifies a stateless lowering adapter from SCB v0.1 Resolved Proxy Grants to Vercel Sandbox `NetworkPolicy` that:
 
-1. Fails closed (`scb_unsupported`) by default for `mode: "placeholder"` and always fails closed for placements and ports that `NetworkPolicy` cannot express.
-2. Provides explicit opt-in lowering strategies (`match-headers` and `ambient`) for `mode: "placeholder"` that record every degraded SCB conformance invariant in a machine-readable `degradations[]` report.
+1. Fails closed (`scb_unsupported`) by default for `mode: "placeholder"` and always fails closed for placements, ports, and deny rules that `NetworkPolicy` cannot express safely.
+2. Provides explicit opt-in lowering strategies (`match-headers` and `ambient`) for `mode: "placeholder"` that report every degraded SCB conformance invariant in a machine-readable `degradations[]` array.
 3. Preserves SCB §3.1 separation between credential authorization and outer network firewalling, and SCB §8.2 secret-free diagnostics.
 
 ---
 
-## 2. Target Matrix
+## 2. Concrete Example
+
+Before the target matrix and rule grammar, here is what lowering looks like for a single placeholder-mode grant with `deny`-before-`allow` rules on `vercel-sandbox-v5` under opt-in `placeholderStrategy: "match-headers"`:
+
+**Input (Resolved Proxy Grant):**
+
+```json
+{
+  "spec_version": "0.1",
+  "grant_id": "gr-api",
+  "mode": "placeholder",
+  "expires_at": "2026-12-09T21:00:00Z",
+  "profile": {
+    "spec_version": "0.1",
+    "id": "example.api",
+    "credentials": [
+      {
+        "id": "token",
+        "env": ["EXAMPLE_API_TOKEN"],
+        "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+      }
+    ],
+    "endpoints": [
+      {
+        "host": "api.example.test",
+        "rules": [
+          { "action": "deny", "paths": ["/v1/admin/**"] },
+          { "action": "allow", "methods": ["GET", "POST"], "paths": ["/v1/**"] }
+        ]
+      }
+    ]
+  },
+  "bindings": {
+    "token": {
+      "placeholder": "scb_ph_v1_91ab4f02c8e71234567890abcdef12",
+      "secret": { "kind": "inline", "value": "sk_live_real_secret" }
+    }
+  }
+}
+```
+
+**Lowered output (`lowerScbGrantsToNetworkPolicy([grant], { target: "vercel-sandbox-v5", placeholderStrategy: "match-headers", basePolicy: "allow-all" })`):**
+
+- `guestEnv`: `{ "EXAMPLE_API_TOKEN": "scb_ph_v1_91ab4f02c8e71234567890abcdef12" }` (never contains the real secret).
+- `timers`: `[{ grantId: "gr-api", expiresAt: "2026-12-09T21:00:00Z", expiresAtMs: ..., ttlMs: ..., expired: false }]`.
+- `networkPolicy`:
+
+```json
+{
+  "allow": {
+    "*": [],
+    "api.example.test": [
+      {
+        "match": {
+          "headers": [
+            {
+              "key": { "regex": "^(?i:authorization)$" },
+              "value": { "regex": "^(?i:bearer) scb_ph_v1_91ab4f02c8e71234567890abcdef12$" }
+            }
+          ],
+          "path": { "regex": "^/v1/admin(?:/.*)?$" }
+        },
+        "response": {
+          "statusCode": 403,
+          "contentType": "application/json",
+          "body": "{\"error\":\"scb_endpoint_denied\"}"
+        }
+      },
+      {
+        "match": {
+          "headers": [
+            {
+              "key": { "regex": "^(?i:authorization)$" },
+              "value": { "regex": "^(?i:bearer) scb_ph_v1_91ab4f02c8e71234567890abcdef12$" }
+            }
+          ],
+          "method": ["GET", "POST"],
+          "path": { "regex": "^/v1(?:/.*)?$" }
+        },
+        "transform": [{ "headers": { "Authorization": "Bearer sk_live_real_secret" } }]
+      },
+      {
+        "match": {
+          "headers": [
+            {
+              "key": { "regex": "^(?i:authorization)$" },
+              "value": { "regex": "^(?i:bearer) scb_ph_v1_91ab4f02c8e71234567890abcdef12$" }
+            }
+          ]
+        },
+        "response": {
+          "statusCode": 403,
+          "contentType": "application/json",
+          "body": "{\"error\":\"scb_endpoint_denied\"}"
+        }
+      }
+    ]
+  }
+}
+```
+
+- `degradations`: lists the unverified/degraded invariants (`SCB-04`, `SCB-05`, `SCB-06`, `SCB-07`, `SCB-08`, `SCB-09`, `SCB-10`, `SCB-12`, and `SCB-16`) so the caller sees every gap explicitly.
+
+Unauthenticated requests to `api.example.test` do not match the placeholder header rule and pass through untouched (`SCB-15`). Re-lowering after `expires_at` removes the secret transform completely and leaves only a `403 scb_grant_expired` rule matched on the placeholder.
+
+---
+
+## 3. Alternatives and Tradeoffs
+
+We considered three alternatives before settling on a stateless lowering adapter with `placeholderStrategy: "fail-closed"` as the default:
+
+1. **Wait for native `scb.core` in Vercel Sandbox.** Cleanest long-term semantics, but leaves control planes supporting both local microVMs (`local-sandbox-scb`) and hosted Vercel Sandboxes maintaining two incompatible credential formats until native support ships.
+2. **Route hosted Vercel Sandbox egress through an external SCB proxy via `forwardURL`.** Preserves full `scb.core` semantics (including Basic auth, path canonicalization, and per-request keep-alive cutoffs), at the cost of deploying, scaling, and securing a separate proxy service in the request path. This remains a valid escape hatch for grants the adapter rejects (`SCB-02`, `SCB-18`–`SCB-21`).
+3. **Default placeholder grants to `match-headers` or `ambient` lowering.** Convenient, but violates SCB's fail-closed contract: callers expecting full `scb.core` enforcement would silently inherit keep-alive TTL and path-canonicalization gaps. Defaulting to `fail-closed` makes every degraded lowering an explicit caller decision.
+
+**Tradeoffs accepted by this design:**
+
+- The adapter is stateless and pure: it cannot hold open connections or run timers itself. Lifecycle enforcement (`SCB-08`–`SCB-10`) depends on the host control plane scheduling re-lowering from `timers[]` and calling `sandbox.update({ networkPolicy })`.
+- As confirmed empirically in Section 8, `sandbox.update({ networkPolicy })` only takes effect on new TLS connections and does not tear down open HTTP/1.1 keep-alive tunnels. Control planes that need hard mid-connection revocation or short-TTL enforcement on long-lived sockets cannot rely on `NetworkPolicy` lowering alone.
+
+---
+
+## 4. Target Matrix
 
 The lowering adapter targets three proxy tiers with structural parity against `@vercel/sandbox@5.1.0` types:
 
@@ -66,9 +188,9 @@ Regular expressions in `NetworkPolicyMatcher.regex` use RE2 (no lookahead, lookb
 
 ---
 
-## 3. Mapping Classification
+## 5. Mapping Classification
 
-### 3.1 Always Fail-Closed (`scb_unsupported`)
+### 5.1 Always Fail-Closed (`scb_unsupported`)
 
 Regardless of target or `placeholderStrategy`, the adapter rejects any grant requiring mechanics that static `NetworkPolicy` header transforms cannot implement:
 
@@ -83,7 +205,7 @@ Regardless of target or `placeholderStrategy`, the adapter rejects any grant req
 | `deny` rules on `vercel-sandbox-v2` or `transform-only` | `scb.l7_rules` | Targets without `response` rules cannot return `403 scb_endpoint_denied` on denied paths. |
 | `deny` rules in `mode: "inject"` or `placeholderStrategy: "ambient"` | `scb.l7_rules` | Without a placeholder header selector, emitting a `403` `response` rule would reject unauthenticated requests to the same host and violate `SCB-15` orthogonality. |
 
-### 3.2 Direct Lowering (`mode: "inject"`)
+### 5.2 Direct Lowering (`mode: "inject"`)
 
 Grants with `mode: "inject"`, port `443`, a single `authorization` or `header` placement, and no `deny` rules lower under all three targets and all three placeholder strategies (including the default `fail-closed`):
 
@@ -93,7 +215,7 @@ Grants with `mode: "inject"`, port `443`, a single `authorization` or `header` p
 - Overlapping unconditional rules targeting *different* header slots merge into a single multi-header `transform` rule when they share the exact same host and are both unguarded; overlapping wildcard hosts or differing match predicates fail closed with `scb_grant_conflict` so first-match-wins evaluation never silently drops a credential.
 - Transport and lifecycle degradations (`SCB-07`, `SCB-08` when `expires_at !== null`, `SCB-09`, `SCB-10`, and `SCB-16` when `rules` is non-empty) are reported in `degradations[]`.
 
-### 3.3 Opt-In Placeholder Lowering (`mode: "placeholder"`)
+### 5.3 Opt-In Placeholder Lowering (`mode: "placeholder"`)
 
 | Strategy | Behavior | Preserved Invariants | Degraded Invariants |
 | --- | --- | --- | --- |
@@ -103,9 +225,9 @@ Grants with `mode: "inject"`, port `443`, a single `authorization` or `header` p
 
 ---
 
-## 4. `match.headers`, Path Globs, and `response` Lowering Semantics
+## 6. `match.headers`, Path Globs, and `response` Lowering Semantics
 
-### 4.1 Header Matchers
+### 6.1 Header Matchers
 
 HTTP header names are matched case-insensitively using RE2 scoped case-insensitive groups (`(?i:...)`), which are valid in both RE2 and ES2025 `RegExp`:
 
@@ -119,7 +241,7 @@ HTTP header names are matched case-insensitively using RE2 scoped case-insensiti
   - `value: { exact: "<prefix><placeholder>" }`
   - Outbound `transform.headers` sets `[name]` to `"<prefix><secret>"`.
 
-### 4.2 Path Glob Compilation (`compilePathGlobToRe2`)
+### 6.2 Path Glob Compilation (`compilePathGlobToRe2`)
 
 SCB v0.1 `path-glob` patterns (§4.1, §6.4) compile to anchored RE2 regular expressions without lookahead or backreferences:
 
@@ -132,9 +254,9 @@ SCB v0.1 `path-glob` patterns (§4.1, §6.4) compile to anchored RE2 regular exp
   - Trailing `<prefix>/**` compiles to `^<prefix>(?:/.*)?$` (matching `/v1`, `/v1/`, and `/v1/a/b`, and rejecting `/v10/items`).
   - Interior `<prefix>/**/<rest>` compiles to `^<prefix>/(?:[^/]+/)*<rest>$`.
 
-Because `NetworkPolicy` path matchers inspect raw request-target paths rather than running SCB §6.3 canonicalization (`remove_dot_segments`, `%2e%2e` decoding, and `400 scb_malformed_path` on `%2f` or `\`), any lowered endpoint with non-empty `rules` always emits an `SCB-16` high-severity degradation.
+Because `NetworkPolicy` path matchers do not perform full SCB §6.3 canonicalization (`%2e%2e` decoding and `400 scb_malformed_path` rejection on `%2f` or `\`, see Section 8), any lowered endpoint with non-empty `rules` always emits an `SCB-16` high-severity degradation.
 
-### 4.3 Per-Host Rule Ordering (First-Match-Wins on `v5`)
+### 6.3 Per-Host Rule Ordering (First-Match-Wins on `v5`)
 
 For each host in `networkPolicy.allow`, rules are emitted in deterministic order:
 
@@ -152,13 +274,15 @@ For each host in `networkPolicy.allow`, rules are emitted in deterministic order
 
 Unauthenticated requests carry no placeholder, so they skip steps 2–4 and fall through to the outer firewall policy (`SCB-15`).
 
-### 4.4 Lifecycle Timers (`SCB-08`, `SCB-09`, `SCB-10`)
+### 6.4 Lifecycle Timers (`SCB-08`, `SCB-09`, `SCB-10`)
 
-Every grant with a non-null `expires_at` produces an entry in `timers[]` (`{ grantId, expiresAt, expiresAtMs, ttlMs, expired }`). The host control plane schedules re-lowering and calls `sandbox.updateNetworkPolicy(...)` on expiry, revocation, or token rotation. When re-lowered at `nowMs >= expiresAtMs`, the adapter omits the expired secret completely and (on `v5` `match-headers`) installs a `403 scb_grant_expired` rule in its place.
+Every grant with a non-null `expires_at` produces an entry in `timers[]` (`{ grantId, expiresAt, expiresAtMs, ttlMs, expired }`). The host control plane schedules re-lowering and calls `sandbox.update({ networkPolicy })` (preferred over the deprecated `updateNetworkPolicy`) on expiry, revocation, or token rotation. When re-lowered at `nowMs >= expiresAtMs`, the adapter omits the expired secret completely and (on `v5` `match-headers`) installs a `403 scb_grant_expired` rule in its place.
 
 ---
 
-## 5. Outer Firewall Composition (§3.1)
+## 7. Outer Firewall Composition (§3.1) and Validation (§8.2)
+
+### 7.1 Outer Firewall Composition
 
 SCB §3.1 prohibits attaching a credential grant from silently widening an outer deny-all or allow-list firewall. The adapter enforces this through `options.basePolicy` and `options.widenOuterPolicy` (default `false`):
 
@@ -169,9 +293,7 @@ SCB §3.1 prohibits attaching a credential grant from silently widening an outer
 | `"deny-all"` | Fails closed (`scb_grant_conflict`) if any bound host exists (returns `"deny-all"` if `grants` is empty). | Emits `{ allow: loweredHostRules }`. |
 | `{ allow, subnets }` | Verifies every bound host is covered by an existing pattern in `basePolicy.allow` (`*`, exact match, or covering wildcard via `hostPatternCovers`) and fails closed (`scb_grant_conflict`) if any bound host is uncovered or if a matching/covering host carries existing non-response (`transform`/`forwardURL`) rules. Preserves existing `response` (denial) rules (including from covering wildcards) ahead of lowered SCB rules and preserves `subnets`. | Adds uncovered bound hosts to `allow`, preserves existing `response` rules ahead of lowered SCB rules, keeps existing non-response rules after SCB rules, and preserves `subnets`. |
 
----
-
-## 6. Validation and Secret-Free Diagnostics (§8.2)
+### 7.2 Validation and Secret-Free Diagnostics
 
 Before lowering, `validateScbGrant` enforces SCB v0.1 schema and binding rules:
 
@@ -189,7 +311,38 @@ Per §8.2, raw secret values and `secret.uri` strings never appear in `reasons`,
 
 ---
 
-## 7. Conformance Verification Across All 21 Vectors
+## 8. Live `@vercel/sandbox@5.1.0` Verification Findings
+
+On `2026-12-09`, we ran an end-to-end wire probe inside an ephemeral `@vercel/sandbox@5.1.0` microVM using the exact `NetworkPolicy` emitted by `lowerScbGrantsToNetworkPolicy` (`target: "vercel-sandbox-v5"`, `placeholderStrategy: "match-headers"`, `emitMisboundDenyRules: true`) against two bound HTTPS echo hosts plus an unbound host (`example.com`).
+
+### 8.1 Confirmed Behaviors
+
+- **RE2 `(?i:...)` header key and value matching (`SCB-01`, `SCB-03`, `SCB-15`):** `sandbox.update({ networkPolicy })` accepted all lowered RE2 patterns cleanly. Both `Authorization: Bearer <ph>` and lowercase `authorization: bearer <ph>` substituted `Bearer <secret>`; lowercase `x-api-key: Key <ph2>` substituted `Key <secret2>`; uppercasing the placeholder left it unreplaced (case-sensitive placeholder preserved); unauthenticated requests reached upstream with no credentials injected.
+- **Strict first-match-wins across all 5 rule layers (`SCB-04`, `SCB-05`, `SCB-16`, §3.1):**
+  - Outer `basePolicy` `451` denial on `/v1/outer-blocked` beat a valid SCB placeholder.
+  - Wrong-slot replay (`Authorization: Bearer <ph>` paired with `X-API-Key: <ph>` on the same request) returned `403 {"error":"scb_placeholder_misbound"}`, confirming wrong-slot `response` rules ahead of `transform` rules preempt substitution.
+  - Cross-host replay (`<ph>` sent to the second bound host) returned `403 {"error":"scb_placeholder_misbound"}`.
+  - Leading `deny` (`/v1/admin/secret`) and trailing catch-all (`DELETE /v1/items`, `GET /v2/other`) returned `403 {"error":"scb_endpoint_denied"}` without forwarding upstream.
+- **Selective TLS interception:** Dialing `example.com` (permitted via `"example.com": []`) presented its upstream certificate (`Cloudflare TLS Issuing ECC CA 3`), confirming TLS passthrough. Dialing bound hosts carrying `match.headers` / `response` / `transform` rules presented `Vercel Network Proxy CA`, confirming MITM triggers selectively on hosts with rules.
+
+### 8.2 Confirmed Boundaries (Empirical Basis for Degradations)
+
+- **Per-connection policy snapshotting on open HTTP/1.1 keep-alive sockets (`SCB-08`, `SCB-09`, `SCB-10`):** With a single persistent TLS HTTP/1.1 keep-alive socket held open inside the sandbox:
+  1. Calling `sandbox.update({ networkPolicy })` to rotate `secret_v1` → `secret_v2` took effect immediately on a **new** connection (`Bearer secret_v2`), while subsequent requests on the **existing open keep-alive socket** stayed open and continued injecting the stale `secret_v1`.
+  2. Calling `sandbox.update({ networkPolicy })` with an expired grant (`403 scb_grant_expired`, zero secret bytes in policy) immediately returned `403 {"error":"scb_grant_expired"}` on a **new** connection, while the **existing open keep-alive socket** remained open and continued returning `200 OK` with `secret_v1`.
+  
+  This confirms that `SCB-08`–`SCB-10` cannot be closed by control-plane policy rewrites alone; per-request policy re-evaluation or tunnel teardown on `sandbox.update` is required at the proxy layer.
+- **Partial path normalization (`SCB-16`):** Sending raw HTTP/1.1 request targets over TLS (bypassing client URL normalization) against `deny /v1/admin/**` + `allow /v1/**` showed:
+  - `GET /v1/items/../admin/keys` → `403 {"error":"scb_endpoint_denied"}` (the proxy normalized literal `..` segments before rule matching).
+  - `GET /v1/items/%2e%2e/admin/keys` → `200 OK` with secret injected (proxy did not decode `%2e%2e` and forwarded `/v1/items/%2e%2e/admin/keys` upstream).
+  - `GET /v1/admin%2fkeys` → `200 OK` with secret injected (not rejected with `400 scb_malformed_path`).
+  - `GET /v1/admin\keys` → `200 OK` with secret injected (proxy percent-encoded `\` to `/v1/admin%5Ckeys` and allowed it).
+
+  This confirms the high-severity `SCB-16` degradation is empirically warranted whenever endpoint `rules` are lowered to `NetworkPolicy`.
+
+---
+
+## 9. Conformance Verification Across All 21 Vectors
 
 The companion test suite ([`packages/vercel-sandbox-adapter/test/conformance.test.mjs`](../packages/vercel-sandbox-adapter/test/conformance.test.mjs)) loads all 21 JSON fixtures from [`conformance/v0.1/`](../conformance/v0.1/) (`SCB-01.json` through `SCB-21.json`), materializes `expires_at_offset_sec` relative to a fixed test clock, and verifies every `(strategy, target)` cell plus zero secret leakage:
 
@@ -202,9 +355,9 @@ The companion test suite ([`packages/vercel-sandbox-adapter/test/conformance.tes
 | `SCB-05` | Wrong placement slot | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-05`; optional `403` on known headers) | Lowered (degraded `SCB-05`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-05`) |
 | `SCB-06` | Plaintext HTTP refusal | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-06`) | Lowered (degraded `SCB-06`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-06`) |
 | `SCB-07` | SNI vs. `Host` mismatch | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-07`) | Lowered (degraded `SCB-07`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-07`) |
-| `SCB-08` | Keep-alive TTL expiry | `scb_unsupported` (`scb.core`) | Lowered (`timers` + degraded `SCB-08`; post-expiry `403`) | Lowered (`timers` + degraded `SCB-08`) | `scb_unsupported` (`scb.core`) | Lowered (`timers` + degraded `SCB-08`) |
+| `SCB-08` | Keep-alive TTL expiry | `scb_unsupported` (`scb.core`) | Lowered (`timers` + degraded `SCB-08`; post-expiry `403` on new conns) | Lowered (`timers` + degraded `SCB-08`) | `scb_unsupported` (`scb.core`) | Lowered (`timers` + degraded `SCB-08`) |
 | `SCB-09` | Explicit revocation | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-09`) | Lowered (degraded `SCB-09`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-09`) |
-| `SCB-10` | In-place rotation | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-10`; re-lower rotates secret) | Lowered (degraded `SCB-10`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-10`) |
+| `SCB-10` | In-place rotation | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-10`; re-lower rotates secret on new conns) | Lowered (degraded `SCB-10`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-10`) |
 | `SCB-11` | Placeholder in JSON body | `scb_unsupported` (`scb.core`) | Lowered (`SCB-11` preserved) | Lowered (`SCB-11` preserved) | `scb_unsupported` (`scb.core`) | Lowered (`SCB-11` preserved) |
 | `SCB-12` | Duplicate `Authorization` | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-12`) | Lowered (degraded `SCB-12`) | `scb_unsupported` (`scb.core`) | Lowered (degraded `SCB-12`) |
 | `SCB-13` | `ref` + `path_template` admission | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.path_template`) | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.path_template`) | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.core`, `scb.path_template`) | Step 0: `scb_invalid_grant`; Step 1: `scb_unsupported` (`scb.path_template`) |
@@ -219,6 +372,12 @@ The companion test suite ([`packages/vercel-sandbox-adapter/test/conformance.tes
 
 ---
 
-## 8. Migration Path to Native `scb.core`
+## 10. Open Questions and Migration Path to Native `scb.core`
 
-When a hosted sandbox proxy adds native `scb.core` grant admission, the control plane replaces the lowering adapter call with direct Resolved Proxy Grant submission. Profiles, guest placeholder environment variables, and templated guest files remain unchanged, and the degraded invariants listed in Section 7 close without touching workload configuration.
+With the proxy wire mechanics verified empirically, the remaining questions are product and roadmap decisions for the Vercel Sandbox team:
+
+1. **Keep-alive policy reload vs. tunnel teardown:** Should `sandbox.update({ networkPolicy })` re-evaluate rules per request on open HTTP/1.1 keep-alive connections (or close affected MITM connections), closing the `SCB-08`–`SCB-10` gap for lowered grants?
+2. **Path canonicalization in `NetworkPolicy`:** Should the proxy reject `%2e%2e`, `%2f`, and `\` before evaluating `match.path` (or offer an opt-in strict mode), closing `SCB-16`?
+3. **Lowering vs. native `scb.core`:** Does Vercel Sandbox want to extend `NetworkPolicy` further (e.g., Basic auth slot transforms and per-request expiry) or adopt native SCB v0.1 Resolved Proxy Grant admission directly?
+
+When a hosted sandbox proxy adds native `scb.core` grant admission, the control plane replaces the lowering adapter call with direct Resolved Proxy Grant submission. Profiles, guest placeholder environment variables, and templated guest files remain unchanged, and the degraded invariants in Section 9 close without touching workload configuration.

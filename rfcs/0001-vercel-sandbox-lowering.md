@@ -428,7 +428,7 @@ The companion test suite ([`packages/vercel-sandbox-adapter/test/conformance.tes
 
 ### 10.1 Canonical Schema and `@scb/core` Split
 
-Generic SCB v0.1 types, strict secret-free grant and batch validation, `mintScbPlaceholder()`, and host/path-glob utilities now live in [`packages/scb-core/`](../packages/scb-core/), backed by machine-readable Draft 2020-12 JSON Schemas in [`schema/v0.1/`](../schema/v0.1/) and the language-neutral admission conformance corpus in [`conformance/v0.1/admission/cases.json`](../conformance/v0.1/admission/cases.json) (`ADM-01`–`ADM-32`). `packages/vercel-sandbox-adapter` imports `@scb/core` and focuses strictly on `@vercel/sandbox@5.1.0` `NetworkPolicy` lowering, while downstream implementations (such as Maintainer's `scb.ts` and `local-sandbox-scb/src/parse.rs`) can test directly against the same schemas and admission fixtures.
+Generic SCB v0.1 types, strict secret-free grant and batch validation, `mintScbPlaceholder()`, and host/path-glob utilities now live in [`packages/scb-core/`](../packages/scb-core/), backed by machine-readable Draft 2020-12 JSON Schemas in [`schema/v0.1/`](../schema/v0.1/) and the language-neutral admission conformance corpus in [`conformance/v0.1/admission/cases.json`](../conformance/v0.1/admission/cases.json) (`ADM-01`–`ADM-33`). `packages/vercel-sandbox-adapter` imports `@scb/core` and focuses strictly on `@vercel/sandbox@5.1.0` `NetworkPolicy` lowering, while downstream implementations (such as Maintainer's `scb.ts` and `local-sandbox-scb/src/parse.rs`) can test directly against the same schemas and admission fixtures.
 
 ### 10.2 Open Questions for Vercel Sandbox
 

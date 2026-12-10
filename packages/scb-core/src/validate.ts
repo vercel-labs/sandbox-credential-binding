@@ -1,4 +1,4 @@
-import { isValidHostPattern, isValidPathGlob } from "./glob.ts";
+import { hostsOverlap, isValidHostPattern, isValidPathGlob } from "./glob.ts";
 import type {
   ScbBindingEntry,
   ScbCapability,
@@ -973,11 +973,69 @@ export function validateScbGrant(
   };
 }
 
+function injectPlacementSlotKey(placement: ScbPlacement): string | null {
+  if (placement.kind === "authorization") {
+    return "header:authorization";
+  }
+  if (placement.kind === "header") {
+    return `header:${placement.name.toLowerCase()}`;
+  }
+  if (placement.kind === "query") {
+    return `query:${placement.param}`;
+  }
+  return null;
+}
+
+function endpointAllowMethods(
+  rules: readonly ScbHttpRule[] | undefined,
+): Set<string> | null {
+  const allowRules = (rules ?? []).filter(
+    (r) => (r.action ?? "allow") === "allow",
+  );
+  if (allowRules.length === 0) {
+    return null;
+  }
+  const methods = new Set<string>();
+  for (const rule of allowRules) {
+    if (!rule.methods || rule.methods.length === 0) {
+      return null;
+    }
+    for (const m of rule.methods) {
+      methods.add(m);
+    }
+  }
+  return methods;
+}
+
+function methodSetsOverlap(
+  a: Set<string> | null,
+  b: Set<string> | null,
+): boolean {
+  if (a === null || b === null) {
+    return true;
+  }
+  for (const m of a) {
+    if (b.has(m)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+type BatchInjectClaim = {
+  grantId: string;
+  host: string;
+  port: number;
+  slot: string;
+  methods: Set<string> | null;
+};
+
 /**
  * Validates a batch of SCB v0.1 Resolved Proxy Grants atomically, enforcing
  * per-grant schema/semantic rules and cross-grant conflict invariants
- * (duplicate `grant_id`, duplicate `placeholder`, colliding `env[]`, and
- * colliding `files[].path`). Never includes secret bytes or URIs in diagnostics.
+ * (duplicate `grant_id`, duplicate `placeholder`, colliding `env[]`,
+ * colliding `files[].path`, and overlapping `mode: "inject"` `(host, port, slot)`
+ * claims per §6.1 Step 5). Never includes secret bytes or URIs in diagnostics.
  */
 export function validateScbGrantBatch(
   inputs: readonly unknown[],
@@ -997,6 +1055,7 @@ export function validateScbGrantBatch(
   const seenPlaceholders = new Map<string, string>();
   const seenEnv = new Map<string, string>();
   const seenFilePaths = new Map<string, string>();
+  const injectClaims: BatchInjectClaim[] = [];
 
   for (let i = 0; i < inputs.length; i += 1) {
     const res = validateScbGrant(inputs[i], options);
@@ -1070,6 +1129,53 @@ export function validateScbGrantBatch(
               };
             }
             seenFilePaths.set(file.path, grant.grant_id);
+          }
+        }
+      }
+    } else {
+      // §6.1 Step 5: reject overlapping inject grants targeting the same (host, port, slot)
+      // unless disjoint HTTP methods make them mutually exclusive.
+      for (const endpoint of grant.profile.endpoints) {
+        const port = endpoint.port ?? 443;
+        const allowedCredIds = endpoint.credentials
+          ? new Set(endpoint.credentials)
+          : null;
+        const methods = endpointAllowMethods(endpoint.rules);
+        for (const cred of grant.profile.credentials) {
+          if (
+            !Object.prototype.hasOwnProperty.call(grant.bindings, cred.id) ||
+            (allowedCredIds !== null && !allowedCredIds.has(cred.id))
+          ) {
+            continue;
+          }
+          for (const placement of cred.placements) {
+            const slot = injectPlacementSlotKey(placement);
+            if (!slot) {
+              continue;
+            }
+            for (const existing of injectClaims) {
+              if (
+                existing.port === port &&
+                existing.slot === slot &&
+                hostsOverlap(existing.host, endpoint.host) &&
+                methodSetsOverlap(existing.methods, methods)
+              ) {
+                return {
+                  ok: false,
+                  error: "scb_grant_conflict",
+                  reasons: [
+                    `overlapping inject binding for slot "${slot}" on "${existing.host}:${existing.port}" ("${existing.grantId}") and "${endpoint.host}:${port}" ("${grant.grant_id}") (§6.1 Step 5, SCB-17)`,
+                  ],
+                };
+              }
+            }
+            injectClaims.push({
+              grantId: grant.grant_id,
+              host: endpoint.host,
+              port,
+              slot,
+              methods,
+            });
           }
         }
       }

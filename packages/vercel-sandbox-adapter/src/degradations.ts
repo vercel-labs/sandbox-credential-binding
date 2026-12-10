@@ -61,12 +61,12 @@ export function collectDegradations(
     // Universal declarative NetworkPolicy degradations.
     record(map, {
       conformanceId: "SCB-07",
-      code: "sni_host_reconciliation_unverified",
+      code: "sni_host_non_scb_error",
       severity: "warning",
-      confidentiality: "degraded",
+      confidentiality: "preserved",
       grantId,
       message:
-        "Declarative NetworkPolicy delegates TLS SNI vs. HTTP Host reconciliation (scb_authority_mismatch) to the host proxy.",
+        "Live @vercel/sandbox@5.1.0 probes confirmed the proxy blocks SNI vs. HTTP Host/:authority mismatches on both HTTP/1.1 and HTTP/2 with plain-text 403 (0 bytes forwarded upstream), but does not return the structured JSON scb_authority_mismatch body.",
     });
 
     if (grant.expiresAt !== null) {
@@ -152,12 +152,12 @@ export function collectDegradations(
 
       record(map, {
         conformanceId: "SCB-06",
-        code: "plaintext_http_unverified",
+        code: "plaintext_http_no_403",
         severity: "warning",
         confidentiality: "preserved",
         grantId,
         message:
-          "Declarative NetworkPolicy does not emit 403 scb_plaintext_refused on plaintext HTTP requests carrying a placeholder (placeholders hold no secret bytes and never substitute on port 80).",
+          "Live @vercel/sandbox@5.1.0 probes confirmed plaintext port 80 connections to rule-bearing hosts reset (ECONNRESET) without substituting secrets, rather than returning 403 scb_plaintext_refused.",
       });
 
       record(map, {

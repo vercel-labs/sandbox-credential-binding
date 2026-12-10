@@ -338,6 +338,7 @@ describe("SCB v0.1 conformance suite (SCB-01..SCB-21) on @vercel/sandbox@5.1.0",
             assert.equal(byId.get("SCB-10")?.severity, "high");
             assert.equal(byId.get("SCB-7.4")?.severity, "high");
             assert.equal(byId.get("SCB-07")?.severity, "warning");
+            assert.equal(byId.get("SCB-07")?.confidentiality, "preserved");
 
             if (strategy === "match-headers" && fixture.id !== "SCB-17") {
               assert.equal(byId.has("SCB-14"), false);

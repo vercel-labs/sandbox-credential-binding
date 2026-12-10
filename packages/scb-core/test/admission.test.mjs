@@ -273,6 +273,31 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
     }
   });
 
+  it("allows a single inject grant with overlapping endpoints bound to the same credential", () => {
+    const grant = {
+      spec_version: "0.1",
+      grant_id: "gr-self-overlap",
+      mode: "inject",
+      expires_at: "2026-12-10T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "multi-ep.api",
+        credentials: [
+          { id: "token", placements: [{ kind: "authorization", scheme: "bearer" }] },
+        ],
+        endpoints: [
+          { host: "api.example.test", port: 443 },
+          { host: "*.example.test", port: 443 },
+        ],
+      },
+      bindings: {
+        token: { secret: { kind: "inline", value: "sk_live_same_secret" } },
+      },
+    };
+    const res = validateScbGrantBatch([grant]);
+    assert.equal(res.ok, true);
+  });
+
   it("mintScbPlaceholder generates valid CSPRNG placeholders matching default and custom prefixes", () => {
     const a = mintScbPlaceholder();
     const b = mintScbPlaceholder();

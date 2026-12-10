@@ -1024,6 +1024,7 @@ function methodSetsOverlap(
 
 type BatchInjectClaim = {
   grantId: string;
+  credId: string;
   host: string;
   port: number;
   slot: string;
@@ -1155,6 +1156,12 @@ export function validateScbGrantBatch(
             }
             for (const existing of injectClaims) {
               if (
+                existing.grantId === grant.grant_id &&
+                existing.credId === cred.id
+              ) {
+                continue;
+              }
+              if (
                 existing.port === port &&
                 existing.slot === slot &&
                 hostsOverlap(existing.host, endpoint.host) &&
@@ -1171,6 +1178,7 @@ export function validateScbGrantBatch(
             }
             injectClaims.push({
               grantId: grant.grant_id,
+              credId: cred.id,
               host: endpoint.host,
               port,
               slot,

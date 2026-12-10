@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  DEFAULT_PLACEHOLDER_PREFIX,
+  isValidRfc3339Timestamp,
+  mintScbPlaceholder,
+  validateScbGrantBatch,
+} from "../src/index.ts";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+const SCHEMA_DIR = path.join(REPO_ROOT, "schema/v0.1");
+const CONFORMANCE_DIR = path.join(REPO_ROOT, "conformance/v0.1");
+const ADMISSION_CASES_PATH = path.join(CONFORMANCE_DIR, "admission/cases.json");
+
+const PROFILE_SCHEMA = JSON.parse(
+  fs.readFileSync(path.join(SCHEMA_DIR, "profile.schema.json"), "utf8"),
+);
+const AUTHORING_GRANT_SCHEMA = JSON.parse(
+  fs.readFileSync(path.join(SCHEMA_DIR, "authoring-grant.schema.json"), "utf8"),
+);
+const RESOLVED_GRANT_SCHEMA = JSON.parse(
+  fs.readFileSync(path.join(SCHEMA_DIR, "resolved-grant.schema.json"), "utf8"),
+);
+
+const SCHEMAS_BY_FILE = {
+  "profile.schema.json": PROFILE_SCHEMA,
+  "authoring-grant.schema.json": AUTHORING_GRANT_SCHEMA,
+  "resolved-grant.schema.json": RESOLVED_GRANT_SCHEMA,
+};
+
+function resolveJsonPointer(doc, pointer) {
+  if (!pointer || pointer === "/") return doc;
+  const parts = pointer
+    .replace(/^\//, "")
+    .split("/")
+    .map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
+  let cur = doc;
+  for (const part of parts) {
+    if (cur === null || typeof cur !== "object" || !(part in cur)) {
+      throw new Error(`Unresolved JSON pointer #${pointer}`);
+    }
+    cur = cur[part];
+  }
+  return cur;
+}
+
+/**
+ * Zero-dependency JSON Schema Draft 2020-12 structural evaluator covering every
+ * keyword used by schema/v0.1/*.schema.json.
+ */
+function validateAgainstSchema(value, schema, rootSchema) {
+  if (schema.$ref) {
+    const [filePart, pointerPart] = schema.$ref.split("#");
+    const targetRoot = filePart ? SCHEMAS_BY_FILE[filePart] : rootSchema;
+    if (!targetRoot) {
+      throw new Error(`Unknown schema ref file: ${filePart}`);
+    }
+    const target = pointerPart
+      ? resolveJsonPointer(targetRoot, pointerPart)
+      : targetRoot;
+    return validateAgainstSchema(value, target, targetRoot);
+  }
+
+  if ("const" in schema) {
+    if (value !== schema.const) return false;
+  }
+
+  if (schema.enum) {
+    if (!schema.enum.includes(value)) return false;
+  }
+
+  if (schema.type) {
+    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
+    const okType = types.some((t) => {
+      if (t === "null") return value === null;
+      if (t === "array") return Array.isArray(value);
+      if (t === "object")
+        return typeof value === "object" && value !== null && !Array.isArray(value);
+      if (t === "integer") return typeof value === "number" && Number.isInteger(value);
+      return typeof value === t;
+    });
+    if (!okType) return false;
+  }
+
+  if (typeof value === "string") {
+    if (schema.minLength !== undefined && value.length < schema.minLength) return false;
+    if (schema.maxLength !== undefined && value.length > schema.maxLength) return false;
+    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) return false;
+    if (schema.format === "date-time" && !isValidRfc3339Timestamp(value)) return false;
+  }
+
+  if (typeof value === "number") {
+    if (schema.minimum !== undefined && value < schema.minimum) return false;
+    if (schema.maximum !== undefined && value > schema.maximum) return false;
+  }
+
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) return false;
+    if (schema.items) {
+      for (const item of value) {
+        if (!validateAgainstSchema(item, schema.items, rootSchema)) return false;
+      }
+    }
+  }
+
+  if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+    if (schema.required) {
+      for (const reqKey of schema.required) {
+        if (!Object.prototype.hasOwnProperty.call(value, reqKey)) return false;
+      }
+    }
+
+    const props = schema.properties ?? {};
+    const patProps = schema.patternProperties
+      ? Object.entries(schema.patternProperties).map(([p, s]) => [new RegExp(p), s])
+      : [];
+
+    for (const [k, v] of Object.entries(value)) {
+      if (schema.propertyNames && !validateAgainstSchema(k, schema.propertyNames, rootSchema)) {
+        return false;
+      }
+      let matched = false;
+      if (Object.prototype.hasOwnProperty.call(props, k)) {
+        matched = true;
+        if (!validateAgainstSchema(v, props[k], rootSchema)) return false;
+      }
+      for (const [re, subSchema] of patProps) {
+        if (re.test(k)) {
+          matched = true;
+          if (!validateAgainstSchema(v, subSchema, rootSchema)) return false;
+        }
+      }
+      if (!matched && schema.additionalProperties !== undefined) {
+        if (schema.additionalProperties === false) return false;
+        if (
+          typeof schema.additionalProperties === "object" &&
+          !validateAgainstSchema(v, schema.additionalProperties, rootSchema)
+        ) {
+          return false;
+        }
+      }
+    }
+  }
+
+  if (schema.allOf) {
+    for (const sub of schema.allOf) {
+      if (!validateAgainstSchema(value, sub, rootSchema)) return false;
+    }
+  }
+
+  if (schema.oneOf) {
+    let matches = 0;
+    for (const sub of schema.oneOf) {
+      if (validateAgainstSchema(value, sub, rootSchema)) matches += 1;
+    }
+    if (matches !== 1) return false;
+  }
+
+  if (schema.not) {
+    if (validateAgainstSchema(value, schema.not, rootSchema)) return false;
+  }
+
+  if (schema.if) {
+    if (validateAgainstSchema(value, schema.if, rootSchema)) {
+      if (schema.then && !validateAgainstSchema(value, schema.then, rootSchema)) {
+        return false;
+      }
+    } else if (schema.else && !validateAgainstSchema(value, schema.else, rootSchema)) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
+describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () => {
+  const admissionCorpus = JSON.parse(fs.readFileSync(ADMISSION_CASES_PATH, "utf8"));
+
+  it("loads admission conformance corpus with 32 ADM cases", () => {
+    assert.equal(admissionCorpus.spec_version, "0.1");
+    assert.equal(admissionCorpus.cases.length, 32);
+  });
+
+  for (const testCase of admissionCorpus.cases) {
+    it(`${testCase.id}: ${testCase.name}`, () => {
+      const schemaMatchesAll = testCase.grants.every((g) =>
+        validateAgainstSchema(g, RESOLVED_GRANT_SCHEMA, RESOLVED_GRANT_SCHEMA),
+      );
+      assert.equal(
+        schemaMatchesAll,
+        testCase.expected.schema_valid,
+        `${testCase.id}: JSON Schema structural result mismatch`,
+      );
+
+      const res = validateScbGrantBatch(testCase.grants, {
+        allowNonExpiring: testCase.options?.allow_non_expiring ?? false,
+      });
+
+      assert.equal(res.ok, testCase.expected.ok, `${testCase.id}: validator ok mismatch (${JSON.stringify(res)})`);
+      if (testCase.expected.ok) {
+        assert.deepEqual(
+          res.required_capabilities,
+          testCase.expected.required_capabilities,
+        );
+      } else {
+        assert.equal(res.error, testCase.expected.error);
+        if (testCase.expected.forbidden_in_diagnostics) {
+          const serialized = JSON.stringify(res);
+          for (const secret of testCase.expected.forbidden_in_diagnostics) {
+            assert.equal(
+              serialized.includes(secret),
+              false,
+              `${testCase.id}: secret substring leaked in diagnostics`,
+            );
+          }
+        }
+      }
+    });
+  }
+
+  it("validates all 21 wire conformance fixtures (SCB-01..SCB-21) against JSON Schemas", () => {
+    const baseMs = Date.parse("2026-12-09T00:00:00Z");
+    const files = fs
+      .readdirSync(CONFORMANCE_DIR)
+      .filter((f) => /^SCB-\d{2}\.json$/.test(f))
+      .sort();
+    assert.equal(files.length, 21);
+
+    for (const file of files) {
+      const fixture = JSON.parse(
+        fs.readFileSync(path.join(CONFORMANCE_DIR, file), "utf8"),
+      );
+      for (const rawGrant of fixture.grants ?? []) {
+        const grant = structuredClone(rawGrant);
+        if ("expires_at_offset_sec" in grant) {
+          grant.expires_at = new Date(
+            baseMs + grant.expires_at_offset_sec * 1000,
+          ).toISOString();
+          delete grant.expires_at_offset_sec;
+        }
+        const hasRef = Object.values(grant.bindings ?? {}).some(
+          (b) => b?.secret?.kind === "ref",
+        );
+        if (hasRef) {
+          assert.equal(
+            validateAgainstSchema(grant, AUTHORING_GRANT_SCHEMA, AUTHORING_GRANT_SCHEMA),
+            true,
+            `${file}: expected authoring-grant.schema.json to accept ref grant`,
+          );
+          assert.equal(
+            validateAgainstSchema(grant, RESOLVED_GRANT_SCHEMA, RESOLVED_GRANT_SCHEMA),
+            false,
+            `${file}: expected resolved-grant.schema.json to reject ref grant`,
+          );
+        } else {
+          assert.equal(
+            validateAgainstSchema(grant, RESOLVED_GRANT_SCHEMA, RESOLVED_GRANT_SCHEMA),
+            true,
+            `${file}: expected resolved-grant.schema.json to accept fixture grant`,
+          );
+          assert.equal(
+            validateAgainstSchema(grant.profile, PROFILE_SCHEMA, PROFILE_SCHEMA),
+            true,
+            `${file}: expected profile.schema.json to accept fixture profile`,
+          );
+        }
+      }
+    }
+  });
+
+  it("mintScbPlaceholder generates valid CSPRNG placeholders matching default and custom prefixes", () => {
+    const a = mintScbPlaceholder();
+    const b = mintScbPlaceholder();
+    assert.notEqual(a, b);
+    assert.ok(a.startsWith(DEFAULT_PLACEHOLDER_PREFIX));
+    assert.ok(a.length >= DEFAULT_PLACEHOLDER_PREFIX.length + 24);
+
+    const custom = mintScbPlaceholder("ghp_scb_");
+    assert.ok(custom.startsWith("ghp_scb_"));
+    assert.throws(() => mintScbPlaceholder("bad prefix!"));
+  });
+});

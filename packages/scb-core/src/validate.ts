@@ -9,6 +9,7 @@ import type {
   ScbHttpRule,
   ScbPlacement,
   ScbProfile,
+  ValidateGrantBatchResult,
   ValidateGrantOptions,
   ValidateGrantResult,
 } from "./types.ts";
@@ -804,14 +805,36 @@ function validateBindings(
       );
     }
 
-    const hasHeaderPlacement =
-      Array.isArray(cred.placements) &&
-      cred.placements.some(
-        (p) => isPlainObject(p) && isHeaderBasedPlacement(p as ScbPlacement),
-      );
-    if (hasHeaderPlacement && HEADER_VALUE_UNSAFE_RE.test(secret.value)) {
+    const placements = Array.isArray(cred.placements)
+      ? cred.placements.filter((p): p is ScbPlacement => isPlainObject(p))
+      : [];
+    const hasRawHeaderPlacement = placements.some(
+      (p) => p.kind === "authorization" || p.kind === "header",
+    );
+    const hasBasicPlacement = placements.some(
+      (p) =>
+        p.kind === "authorization_basic_password" ||
+        p.kind === "authorization_basic_username",
+    );
+    const hasBasicUsernamePlacement = placements.some(
+      (p) => p.kind === "authorization_basic_username",
+    );
+
+    if (secret.value.includes("\x00")) {
+      reasons.push(`${bPath}.secret.value: must not contain NUL bytes (§6.1)`);
+    } else if (hasRawHeaderPlacement && HEADER_VALUE_UNSAFE_RE.test(secret.value)) {
       reasons.push(
         `${bPath}.secret.value: must be printable ASCII without control bytes for header-based placements (§5.2, §6.1)`,
+      );
+    } else if (hasBasicPlacement && /[\r\n\x00]/.test(secret.value)) {
+      reasons.push(
+        `${bPath}.secret.value: must not contain CR, LF, or NUL bytes for Basic auth placements (§6.1)`,
+      );
+    }
+
+    if (hasBasicUsernamePlacement && secret.value.includes(":")) {
+      reasons.push(
+        `${bPath}.secret.value: must not contain ":" for authorization_basic_username (§4.3.4, RFC 7617)`,
       );
     }
   }
@@ -947,5 +970,117 @@ export function validateScbGrant(
     ok: true,
     grant,
     required_capabilities: computeRequiredCapabilities(grant),
+  };
+}
+
+/**
+ * Validates a batch of SCB v0.1 Resolved Proxy Grants atomically, enforcing
+ * per-grant schema/semantic rules and cross-grant conflict invariants
+ * (duplicate `grant_id`, duplicate `placeholder`, colliding `env[]`, and
+ * colliding `files[].path`). Never includes secret bytes or URIs in diagnostics.
+ */
+export function validateScbGrantBatch(
+  inputs: readonly unknown[],
+  options: ValidateGrantOptions = {},
+): ValidateGrantBatchResult {
+  if (!Array.isArray(inputs)) {
+    return {
+      ok: false,
+      error: "scb_invalid_grant",
+      reasons: ["grants must be an array"],
+    };
+  }
+
+  const grants: ScbGrant[] = [];
+  const capabilities = new Set<ScbCapability>();
+  const seenGrantIds = new Set<string>();
+  const seenPlaceholders = new Map<string, string>();
+  const seenEnv = new Map<string, string>();
+  const seenFilePaths = new Map<string, string>();
+
+  for (let i = 0; i < inputs.length; i += 1) {
+    const res = validateScbGrant(inputs[i], options);
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.error,
+        reasons: res.reasons.map((r) => `grants[${i}]: ${r}`),
+      };
+    }
+
+    const grant = res.grant;
+    for (const cap of res.required_capabilities) {
+      capabilities.add(cap);
+    }
+
+    if (seenGrantIds.has(grant.grant_id)) {
+      return {
+        ok: false,
+        error: "scb_grant_conflict",
+        reasons: [`duplicate grant_id "${grant.grant_id}" in batch (§4.4.1)`],
+      };
+    }
+    seenGrantIds.add(grant.grant_id);
+
+    const mode: ScbGrantMode = grant.mode ?? "placeholder";
+    if (mode === "placeholder") {
+      for (const cred of grant.profile.credentials) {
+        const binding = grant.bindings[cred.id];
+        if (!binding) {
+          continue;
+        }
+        if (typeof binding.placeholder === "string") {
+          const prevGrant = seenPlaceholders.get(binding.placeholder);
+          if (prevGrant !== undefined) {
+            return {
+              ok: false,
+              error: "scb_grant_conflict",
+              reasons: [
+                `duplicate placeholder across grants "${prevGrant}" and "${grant.grant_id}" (§6.1 Step 4)`,
+              ],
+            };
+          }
+          seenPlaceholders.set(binding.placeholder, grant.grant_id);
+        }
+        if (cred.env) {
+          for (const envName of cred.env) {
+            const prevGrant = seenEnv.get(envName);
+            if (prevGrant !== undefined) {
+              return {
+                ok: false,
+                error: "scb_grant_conflict",
+                reasons: [
+                  `environment variable "${envName}" collides between grants "${prevGrant}" and "${grant.grant_id}" (§5.3)`,
+                ],
+              };
+            }
+            seenEnv.set(envName, grant.grant_id);
+          }
+        }
+        if (cred.files) {
+          for (const file of cred.files) {
+            const prevGrant = seenFilePaths.get(file.path);
+            if (prevGrant !== undefined) {
+              return {
+                ok: false,
+                error: "scb_grant_conflict",
+                reasons: [
+                  `guest file path "${file.path}" collides between grants "${prevGrant}" and "${grant.grant_id}"`,
+                ],
+              };
+            }
+            seenFilePaths.set(file.path, grant.grant_id);
+          }
+        }
+      }
+    }
+
+    grants.push(grant);
+  }
+
+  return {
+    ok: true,
+    grants,
+    required_capabilities: sortCapabilities(capabilities),
   };
 }

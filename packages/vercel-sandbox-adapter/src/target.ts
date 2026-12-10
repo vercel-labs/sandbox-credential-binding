@@ -1,7 +1,7 @@
 // Target header placement descriptors and pre-lowering supportability checks
 // for @vercel/sandbox@5.1.0 NetworkPolicy.
 
-import { escapeRe2 } from "./glob.ts";
+import { escapeRe2, sortCapabilities } from "../../scb-core/src/index.ts";
 import type {
   NetworkPolicyKeyValueMatcher,
   PlaceholderStrategy,
@@ -10,7 +10,6 @@ import type {
   ScbHeaderLikePlacement,
   ScbHttpRule,
 } from "./types.ts";
-import { sortCapabilities } from "./validate.ts";
 
 export type LoweringConfig = {
   readonly placeholderStrategy: PlaceholderStrategy;

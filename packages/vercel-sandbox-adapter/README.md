@@ -13,11 +13,8 @@ probe findings, and conformance breakdown across `SCB-01` through `SCB-21`.
 ## Exports
 
 - `lowerScbGrantsToNetworkPolicy(grants, options)`
-- `validateScbGrant(grant, options)`
-- `mintScbPlaceholder(prefix?)` and `DEFAULT_PLACEHOLDER_PREFIX`
-- `compilePathGlobToRe2(glob)`
-- `hostsOverlap(a, b)`, `hostMatchesPattern(host, pattern)`, `hostPatternCovers(outer, inner)`
-- Full TypeScript definitions for SCB v0.1 grants, `LowerTombstone`, and `@vercel/sandbox@5.1.0` `NetworkPolicy`
+- Re-exports [`@scb/core`](../scb-core/README.md): `validateScbGrant`, `validateScbGrantBatch`, `mintScbPlaceholder`, `DEFAULT_PLACEHOLDER_PREFIX`, `compilePathGlobToRe2`, `hostsOverlap`, `hostMatchesPattern`, `hostPatternCovers`, and all SCB v0.1 types
+- `@vercel/sandbox@5.1.0` `NetworkPolicy` and `LowerTombstone` TypeScript definitions
 
 ## Usage
 

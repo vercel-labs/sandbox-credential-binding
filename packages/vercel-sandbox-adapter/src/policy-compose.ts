@@ -10,7 +10,7 @@
 //      `(method, path)` match so same-host multi-credential grants sharing
 //      identical allowRules collapse into one transform rule).
 
-import { hostPatternCovers, hostsOverlap } from "./glob.ts";
+import { hostPatternCovers, hostsOverlap } from "../../scb-core/src/index.ts";
 import { asciiCompare } from "./normalize.ts";
 import type {
   NetworkPolicy,

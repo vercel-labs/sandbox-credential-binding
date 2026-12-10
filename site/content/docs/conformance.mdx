@@ -3,10 +3,10 @@ title: Conformance
 description: The 21 executable conformance vectors (SCB-01 through SCB-21), fixture schema, and how implementations verify compliance.
 ---
 
-SCB ships an executable, language-neutral conformance suite (`conformance/v0.1/SCB-01.json` through `SCB-21.json`). Any egress proxy—in Rust, Go, TypeScript, Envoy, or a hosted edge runtime—can run these fixtures against a local mock upstream and verify both client-visible and upstream-visible behavior.
+SCB ships two executable, language-neutral test suites so any egress proxy or control plane—in Rust, Go, TypeScript, Envoy, or a hosted edge runtime—can verify compliance against the same fixtures:
 
-- A proxy claiming conformance to **`scb.core`** MUST pass **`SCB-01` through `SCB-14`**.
-- A proxy advertising any optional capability MUST pass every vector tagged with that capability, and MUST fail closed with `scb_unsupported` for capabilities it does not advertise.
+- **Wire conformance vectors (`conformance/v0.1/SCB-01.json` through `SCB-21.json`):** Run against a local mock upstream to verify client-visible and upstream-visible HTTP/TLS behavior. A proxy claiming **`scb.core`** MUST pass **`SCB-01` through `SCB-14`**; a proxy advertising any optional capability MUST pass every vector tagged with that capability and fail closed with `scb_unsupported` on unadvertised capabilities.
+- **Admission & schema corpus ([`conformance/v0.1/admission/cases.json`](https://github.com/vercel-labs/sandbox-credential-binding/blob/main/conformance/v0.1/admission/cases.json), `ADM-01` through `ADM-32`):** Paired with Draft 2020-12 JSON Schemas in [`schema/v0.1/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/schema/v0.1), verifying strict field admission, `x-` extensions, ABNF grammars, `mode: "inject"` profile reuse, secret-safe diagnostics, and batch `scb_grant_conflict` rules.
 
 > **v0.1 fixture scope:** `SCB-01` through `SCB-19` test full end-to-end wire behavior. In the current `v0.1` fixture pack, `SCB-20.json` (`scb.path_template`) and `SCB-21.json` (`scb.aws_sigv4`) are fail-closed admission stubs asserting `scb_unsupported` with `missing_capabilities`; positive-path fixtures will accompany their first reference implementations. `SCB-13.json` probes `path_template` as an unadvertised capability; if your proxy implements `scb.path_template`, swap in a capability you do not implement for that step.
 
@@ -130,6 +130,14 @@ Each JSON file in `conformance/v0.1/` is self-contained and uses the following t
 ```
 
 ## Running the suite
+
+### TypeScript schema & admission suite (`@scb/core`)
+
+In this repository, [`packages/scb-core`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/scb-core) validates `schema/v0.1/*.schema.json` and runs all 32 admission cases (`ADM-01`–`ADM-32`) alongside all 21 wire fixtures (`SCB-01`–`SCB-21`):
+
+```sh
+cd packages/scb-core && node --test test/*.test.mjs
+```
 
 ### Rust reference harness
 

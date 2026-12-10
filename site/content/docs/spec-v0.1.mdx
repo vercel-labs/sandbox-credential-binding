@@ -321,11 +321,12 @@ pchar-glob         = ALPHA / DIGIT / "-" / "." / "_" / "~" / "*"
 ```
 
 > **Note:** `host-pattern` intentionally rejects bare `*`, single-label
-> wildcards such as `*.com`, IPv4/IPv6 wildcard forms, and uppercase letters
-> (callers or parsers MUST normalize DNS hostnames to lowercase ASCII before
-> validation, and reject trailing dots in profile definitions). A wildcard
-> `*.example.com` requires at least two labels after `*.` to prevent accidental
-> TLD-wide bindings.
+> wildcards such as `*.com`, IPv4/IPv6 wildcard forms, and uppercase letters.
+> Wire JSON profiles and grants MUST already contain lowercase ASCII
+> `host-pattern` values (without trailing dots) and uppercase `http-method`
+> tokens; validators MUST reject unnormalized hostnames or methods rather than
+> silently rewriting them. A wildcard `*.example.com` requires at least two
+> labels after `*.` to prevent accidental TLD-wide bindings.
 
 ### 4.2 Credential Profile
 
@@ -518,7 +519,9 @@ required capability, and wire semantics.
 Identical to `authorization_basic_password` (§4.3.2), except that after
 splitting `<user>:<pass>` on the first `:`, the proxy verifies that `user`
 equals the placeholder, preserves `pass` byte-for-byte (commonly empty, as in
-Stripe or Jira API Basic auth), and re-encodes `<secret>:<pass>`.
+Stripe or Jira API Basic auth), and re-encodes `<secret>:<pass>`. Because
+RFC 7617 splits Basic credentials on the first `:`, a resolved secret bound to
+`authorization_basic_username` MUST NOT contain `:` (`0x3A`).
 
 #### 4.3.5 `query`
 
@@ -595,8 +598,11 @@ lifetime.
 #### 4.4.2 Binding Entry
 
 - **`placeholder`** _(string, OPTIONAL in Authoring Grant, REQUIRED in Resolved
-  Proxy Grant when `mode == "placeholder"`)_: Must satisfy §5.1. Omitted when
-  `mode == "inject"`.
+  Proxy Grant when `mode == "placeholder"`)_: Must satisfy §5.1. MUST be
+  omitted when `mode == "inject"`. When a reusable Credential Profile carrying
+  `credentials[].env[]` or `credentials[].files[]` is attached to a
+  `mode: "inject"` grant, runtimes and proxies MUST ignore those guest
+  placeholder declarations rather than rejecting the profile.
 - **`secret`** _(Secret Descriptor, REQUIRED)_:
   - **Inline ephemeral secret** (valid in both Authoring and Resolved Proxy
     Grants):
@@ -703,10 +709,15 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
      `authorization_basic_*`, `header`), verify `B.secret.value` contains no
      `0x00`, `0x0A`, or `0x0D` bytes (for `authorization_basic_*`, the
      re-encoded Base64 string is header-safe, though `0x00` MUST still be
-     rejected).
+     rejected; for `authorization_basic_username`, `:` (`0x3A`) MUST also be
+     rejected per §4.3.4; for `authorization` and `header`, control bytes and
+     non-ASCII bytes MUST be rejected).
    - If `G.mode == "placeholder"`, verify `B.placeholder` is present, matches
-     `placeholder-value`, and is not already active under a _different_
-     `grant_id` in `S`.
+     `placeholder-value` (using `credential.placeholder_prefix` or the default
+     `"scb_ph_v1_"`), and is not already active under a _different_
+     `grant_id` in `S` (returning `scb_grant_conflict` on duplicate `grant_id`
+     within a batch, duplicate `placeholder`, or colliding guest `env[]` /
+     `files[].path`).
 5. If `G.mode == "inject"`:
    - Verify that every credential in `G.profile.credentials` has exactly one
      placement and that its `kind` is one of `authorization`, `header`, or

@@ -1,26 +1,24 @@
 export {
+  DEFAULT_PLACEHOLDER_PREFIX,
   compilePathGlobToRe2,
+  computeRequiredCapabilities,
   escapeRe2,
   hostMatchesPattern,
   hostPatternCovers,
   hostsOverlap,
-  isValidHostPattern,
-  isValidPathGlob,
-} from "./glob.ts";
-
-export { lowerScbGrantsToNetworkPolicy } from "./lower.ts";
-
-export {
-  DEFAULT_PLACEHOLDER_PREFIX,
-  computeRequiredCapabilities,
   isHeaderBasedPlacement,
   isValidGuestFilePath,
+  isValidHostPattern,
+  isValidPathGlob,
   isValidPlaceholderValue,
   isValidRfc3339Timestamp,
   mintScbPlaceholder,
   sortCapabilities,
   validateScbGrant,
-} from "./validate.ts";
+  validateScbGrantBatch,
+} from "../../scb-core/src/index.ts";
+
+export { lowerScbGrantsToNetworkPolicy } from "./lower.ts";
 
 export type {
   LowerFailure,
@@ -63,6 +61,8 @@ export type {
   ScbQueryPlacement,
   ScbRefSecret,
   ScbSecretDescriptor,
+  ValidateGrantBatchResult,
+  ValidateGrantBatchSuccess,
   ValidateGrantFailure,
   ValidateGrantOptions,
   ValidateGrantResult,

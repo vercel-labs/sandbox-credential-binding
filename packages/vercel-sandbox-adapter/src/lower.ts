@@ -3,7 +3,10 @@
 // files, reconciliation metadata, and explicit degradation diagnostics.
 
 import { collectDegradations } from "./degradations.ts";
-import { compilePathGlobToRe2 } from "./glob.ts";
+import {
+  compilePathGlobToRe2,
+  validateScbGrant,
+} from "../../scb-core/src/index.ts";
 import {
   asciiCompare,
   checkCompositionConflicts,
@@ -34,7 +37,6 @@ import type {
   ScbCapability,
   ScbGrant,
 } from "./types.ts";
-import { validateScbGrant } from "./validate.ts";
 
 const DEFAULT_FILE_MODE = 0o600;
 

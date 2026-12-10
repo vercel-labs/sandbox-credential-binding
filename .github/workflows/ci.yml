@@ -54,6 +54,14 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Typecheck scb-core
+        working-directory: .
+        run: ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.json --noEmit
+
+      - name: Test scb-core (JSON Schemas + admission corpus)
+        working-directory: packages/scb-core
+        run: node --test test/*.test.mjs
+
       - name: Typecheck vercel-sandbox-adapter
         working-directory: .
         run: ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.json --noEmit

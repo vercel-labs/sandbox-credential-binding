@@ -2,7 +2,11 @@
 // SCB v0.1 grants and secret-free tombstones, plus cross-grant collision and
 // composition conflict checks for @vercel/sandbox@5.1.0 first-match-wins.
 
-import { hostsOverlap, isValidHostPattern } from "./glob.ts";
+import {
+  hostsOverlap,
+  isValidHostPattern,
+  isValidPlaceholderValue,
+} from "../../scb-core/src/index.ts";
 import {
   describeHeaderPlacement,
   splitEndpointRules,
@@ -16,7 +20,6 @@ import type {
   ScbGrantMode,
   ScbHttpRule,
 } from "./types.ts";
-import { isValidPlaceholderValue } from "./validate.ts";
 
 const IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;

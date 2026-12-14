@@ -10,7 +10,7 @@
 
 ## 1. Problem Statement
 
-A control plane running sandboxes across both local microVMs (such as `local-sandbox-scb`, which implements `scb.core` natively) and hosted Vercel Sandboxes needs to describe credential access once using SCB v0.1 Profiles and Resolved Proxy Grants.
+A control plane running sandboxes across both local microVMs (such as `guest-sandbox-scb`, which implements `scb.core` natively) and hosted Vercel Sandboxes needs to describe credential access once using SCB v0.1 Profiles and Resolved Proxy Grants.
 
 Vercel Sandbox enforces egress policy outside the guest VM in two ways:
 
@@ -123,7 +123,7 @@ Unauthenticated requests to `api.example.test` do not match the placeholder head
 
 We considered three overall directions before settling on the two-tier model with `placeholderStrategy: "fail-closed"` as the default:
 
-1. **Wait for native `scb.core` in Vercel Sandbox.** Cleanest long-term semantics, but leaves control planes running both local microVMs (`local-sandbox-scb`) and hosted Vercel Sandboxes maintaining two credential formats until native support ships.
+1. **Wait for native `scb.core` in Vercel Sandbox.** Cleanest long-term semantics, but leaves control planes running both local microVMs (`guest-sandbox-scb`) and hosted Vercel Sandboxes maintaining two credential formats until native support ships.
 2. **Require an external `forwardURL` proxy for every grant.** Preserves full `scb.core` semantics (pending boundary qualification), but adds an always-on proxy hop even for simple `mode: "inject"` grants (like an AI Gateway key) that `NetworkPolicy` already handles directly.
 3. **Default placeholder grants to `match-headers` lowering.** Convenient, but violates SCB's fail-closed admission contract: callers expecting full `scb.core` enforcement would silently inherit keep-alive TTL, path-normalization, and persistent secret-residency gaps. Defaulting to `fail-closed` makes degraded lowering an explicit caller choice.
 
@@ -428,7 +428,7 @@ The companion test suite ([`packages/vercel-sandbox-adapter/test/conformance.tes
 
 ### 10.1 Canonical Schema and `@scb/core` Split
 
-Generic SCB v0.1 types, strict secret-free grant and batch validation, `mintScbPlaceholder()`, and host/path-glob utilities now live in [`packages/scb-core/`](../packages/scb-core/), backed by machine-readable Draft 2020-12 JSON Schemas in [`schema/v0.1/`](../schema/v0.1/) and the language-neutral admission conformance corpus in [`conformance/v0.1/admission/cases.json`](../conformance/v0.1/admission/cases.json) (`ADM-01`–`ADM-33`). `packages/vercel-sandbox-adapter` imports `@scb/core` and focuses strictly on `@vercel/sandbox@5.1.0` `NetworkPolicy` lowering, while downstream implementations (such as Maintainer's `scb.ts` and `local-sandbox-scb/src/parse.rs`) can test directly against the same schemas and admission fixtures.
+Generic SCB v0.1 types, strict secret-free grant and batch validation, `mintScbPlaceholder()`, and host/path-glob utilities now live in [`packages/scb-core/`](../packages/scb-core/), backed by machine-readable Draft 2020-12 JSON Schemas in [`schema/v0.1/`](../schema/v0.1/) and the language-neutral admission conformance corpus in [`conformance/v0.1/admission/cases.json`](../conformance/v0.1/admission/cases.json) (`ADM-01`–`ADM-33`). `packages/vercel-sandbox-adapter` imports `@scb/core` and focuses strictly on `@vercel/sandbox@5.1.0` `NetworkPolicy` lowering, while downstream implementations (such as Maintainer's `scb.ts` and `guest-sandbox-scb/src/parse.rs`) can test directly against the same schemas and admission fixtures.
 
 ### 10.2 Open Questions for Vercel Sandbox
 

@@ -18,7 +18,7 @@ const topologies = [
     title: "Container / Worker",
     subtitle: "Standalone HTTP CONNECT proxy",
     transport: "grants.json + HTTPS_PROXY + CA PEM",
-    example: "local-sandbox-scb serve",
+    example: "guest-sandbox-scb serve",
     capability: "scb.core, l7_rules, inject, basic_username, query",
     detail:
       "Runs on the trusted side of the container boundary without modifying the guest network stack.",

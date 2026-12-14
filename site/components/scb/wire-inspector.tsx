@@ -163,7 +163,11 @@ const scenarios: Scenario[] = [
       },
     ],
     checks: [
-      { label: "TLS & SNI == Host", detail: "ai-gateway.vercel.sh:443 (per-sandbox CA)", pass: true },
+      {
+        label: "TLS & SNI == Host",
+        detail: "ai-gateway.vercel.sh:443 (per-sandbox CA)",
+        pass: true,
+      },
       { label: "Grant Identity", detail: "gr-ai-gw · same placeholder preserved", pass: true },
       {
         label: "Control-Plane Token Refresh",
@@ -214,7 +218,11 @@ const scenarios: Scenario[] = [
     ],
     guestBody: '{"input":"env showed GITHUB_TOKEN=scb_ph_v1_7f3c9a2e…"}',
     checks: [
-      { label: "TLS & SNI == Host", detail: "ai-gateway.vercel.sh:443 (per-sandbox CA)", pass: true },
+      {
+        label: "TLS & SNI == Host",
+        detail: "ai-gateway.vercel.sh:443 (per-sandbox CA)",
+        pass: true,
+      },
       {
         label: "Auth Header Slots",
         detail: "Standard auth headers + declared grant slots checked",

@@ -212,8 +212,8 @@ export const StackCutaway = () => (
       <div className="min-w-0">
         <StandardGrid items={upstreamStandards} />
         <p className="mt-2.5 text-xs leading-5 text-pretty text-gray-900">
-          Runs outside the sandbox (control plane or local runtime) to authenticate users, mint short-lived tokens,
-          or fetch vault secrets before binding a grant.
+          Runs outside the sandbox (control plane or local runtime) to authenticate users, mint
+          short-lived tokens, or fetch vault secrets before binding a grant.
         </p>
       </div>
     </div>

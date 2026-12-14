@@ -167,8 +167,9 @@ const HomePage = async () => {
           </h1>
           <p className="mt-5 max-w-2xl text-base leading-7 text-gray-900 sm:text-lg sm:leading-8">
             SCB is a small specification and conformance suite for binding authenticated HTTP access
-            to sandboxes through an external egress proxy. Your control plane or local runtime still gets tokens from OAuth or
-            a secret store, and tools inside the sandbox still send ordinary HTTPS requests.
+            to sandboxes through an external egress proxy. Your control plane or local runtime still
+            gets tokens from OAuth or a secret store, and tools inside the sandbox still send
+            ordinary HTTPS requests.
           </p>
           <div className="mt-7 flex flex-wrap items-center gap-3">
             <Link

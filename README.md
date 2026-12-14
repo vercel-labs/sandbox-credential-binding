@@ -1,6 +1,6 @@
 # Sandbox Credential Binding (SCB)
 
-**Status:** Draft Specification (`v0.1`) · MIT
+**Status:** Draft Specification (`v0.1`) · MIT · [Documentation](https://sandbox-credential-binding.labs.vercel.dev)
 
 A minimal, standards-based specification and conformance suite for binding
 authenticated HTTP access to sandboxes without placing real secrets inside

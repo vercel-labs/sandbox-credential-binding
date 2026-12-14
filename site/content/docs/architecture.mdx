@@ -3,7 +3,7 @@ title: Architecture
 description: Trust boundaries, selective TLS, per-sandbox isolation, grant lifecycles, and VM snapshot safety.
 ---
 
-SCB separates untrusted code inside the sandbox (dependencies, build scripts, coding agents) from the trusted host components that hold credentials: the Secret Source, Sandbox Runtime, and Egress Proxy.
+SCB separates untrusted code inside the sandbox (dependencies, build scripts, coding agents) from the trusted components outside the sandbox that hold credentials: the Secret Source, Sandbox Runtime (a local daemon for local microVMs, or a control plane / orchestrator for cloud sandboxes), and Egress Proxy.
 
 ## System boundaries
 
@@ -15,15 +15,15 @@ Only the **Sandbox Runtime** talks to external Secret Sources (`op://`, Vault, O
 
 <WireInspector />
 
-## Selective TLS & guest CA
+## Selective TLS & per-sandbox CA
 
-SCB has one guest-side prerequisite: the runtime installs an **ephemeral, per-sandbox CA certificate** inside the disposable sandbox (in the system trust store plus runtime-specific env vars such as `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `GIT_SSL_CAINFO`).
+SCB has one prerequisite inside the sandbox: the runtime installs an **ephemeral, per-sandbox CA certificate** inside the disposable sandbox (in the system trust store plus runtime-specific env vars such as `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, and `GIT_SSL_CAINFO`).
 
-The per-sandbox CA private key stays outside guest memory and disk, and the ephemeral CA certificate MUST NEVER be installed into the developer's host OS trust store (spec §9.5).
+The per-sandbox CA private key stays outside sandbox memory and disk, and the ephemeral CA certificate MUST NEVER be installed into the host OS trust store (such as a developer's laptop or worker node, spec §9.5).
 
-Because TLS is terminated _only_ for hosts with active or tombstoned grants, certificate pinning on unrelated hosts stays intact. If a bound upstream itself requires client-side certificate pinning or mTLS from inside the guest, TLS-terminating substitution cannot inspect that connection. And even if guest code bypasses `HTTPS_PROXY` and dials an upstream API directly, it only holds an opaque placeholder—upstream authentication fails without exposing the real credential.
+Because TLS is terminated _only_ for hosts with active or tombstoned grants, certificate pinning on unrelated hosts stays intact. If a bound upstream itself requires client-side certificate pinning or mTLS from inside the sandbox, TLS-terminating substitution cannot inspect that connection. And even if sandbox code bypasses `HTTPS_PROXY` and dials an upstream API directly, it only holds an opaque placeholder—upstream authentication fails without exposing the real credential.
 
-If a guest SDK validates key prefixes locally before dialing, set `placeholder_prefix` (for example `sk_test_scb_`) instead of imitating real vendor prefixes like `ghp_` or `AKIA` that trigger secret scanners and push protection (spec §9.7).
+If an SDK inside the sandbox validates key prefixes locally before dialing, set `placeholder_prefix` (for example `sk_test_scb_`) instead of imitating real vendor prefixes like `ghp_` or `AKIA` that trigger secret scanners and push protection (spec §9.7).
 
 <SelectiveTlsDiagram />
 
@@ -46,7 +46,7 @@ Every proxy claiming conformance to `scb.core` enforces seven invariants:
 3. **Authority reconciliation.** TLS SNI and HTTP `Host` / HTTP/2 `:authority` must match the bound host and port; mismatches fail closed (`403`/`421 scb_authority_mismatch`, [`SCB-07`](/docs/conformance#SCB-07)).
 4. **Confused-deputy and slot binding.** A placeholder bound to Host A in `Authorization: Bearer` fails closed (`403 scb_placeholder_misbound`) if replayed to another inspected host ([`SCB-04`](/docs/conformance#SCB-04)) or placed in a different header such as `X-API-Key` ([`SCB-05`](/docs/conformance#SCB-05)).
 5. **Duplicate header rejection.** Multiple instances of an inspected authentication header fail closed (`400 scb_duplicate_slot`, [`SCB-12`](/docs/conformance#SCB-12)).
-6. **Per-request TTL, revocation, and rotation.** Expiry ([`SCB-08`](/docs/conformance#SCB-08)) and revocation ([`SCB-09`](/docs/conformance#SCB-09)) apply per request on both HTTP/1.1 keep-alive connections and HTTP/2 streams; rotation ([`SCB-10`](/docs/conformance#SCB-10)) swaps secrets in place without restarting guest processes.
+6. **Per-request TTL, revocation, and rotation.** Expiry ([`SCB-08`](/docs/conformance#SCB-08)) and revocation ([`SCB-09`](/docs/conformance#SCB-09)) apply per request on both HTTP/1.1 keep-alive connections and HTTP/2 streams; rotation ([`SCB-10`](/docs/conformance#SCB-10)) swaps secrets in place without restarting sandbox processes.
 7. **No default request-body scanning.** Proxies MUST NOT scan or reject arbitrary HTTP request bodies for placeholder strings ([`SCB-11`](/docs/conformance#SCB-11)), because agents regularly quote tool output and config snippets in LLM requests.
 
 ## Capability architecture
@@ -57,7 +57,7 @@ SCB splits features into a required floor (`scb.core`) and six named capabilitie
 | -------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `scb.core`           | Mandatory floor: `authorization(bearer)`, `authorization_basic_password`, `header`, selective TLS, SNI/`Host` check, confused-deputy rejection, TTL/revocation/rotation (`SCB-01`–`SCB-14`). |
 | `scb.l7_rules`       | Method + RFC 3986 canonicalized segment-glob `allow`/`deny` rules per endpoint (`SCB-15`, `SCB-16`).                                                                                         |
-| `scb.inject`         | Unconditional header injection without requiring a guest-supplied placeholder (`SCB-17`).                                                                                                    |
+| `scb.inject`         | Unconditional header injection without requiring a client-supplied placeholder (`SCB-17`).                                                                                                   |
 | `scb.basic_username` | Basic auth username substitution, e.g. Stripe API keys (`SCB-18`).                                                                                                                           |
 | `scb.query`          | RFC 3986-encoded query parameter substitution with duplicate-param rejection (`SCB-19`).                                                                                                     |
 | `scb.path_template`  | `{credential}` path-segment substitution with log redaction (`SCB-20`).                                                                                                                      |
@@ -65,15 +65,15 @@ SCB splits features into a required floor (`scb.core`) and six named capabilitie
 
 If a grant requires a capability the proxy does not advertise, admission MUST fail closed with `scb_unsupported` ([`SCB-13`](/docs/conformance#SCB-13), [`SCB-20`](/docs/conformance#SCB-20), [`SCB-21`](/docs/conformance#SCB-21)).
 
-> **Trade-off on `scb.inject`:** Unconditional `mode: "inject"` grants do not check for a guest-supplied placeholder, so any request from the sandbox to the bound host receives the stamped header. Prefer `mode: "placeholder"` (`scb.core`) whenever guest tools accept an env var or config file, and reserve `scb.inject` for ambient routing headers or legacy migration.
+> **Trade-off on `scb.inject`:** Unconditional `mode: "inject"` grants do not check for a client-supplied placeholder, so any request from the sandbox to the bound host receives the stamped header. Prefer `mode: "placeholder"` (`scb.core`) whenever tools inside the sandbox accept an env var or config file, and reserve `scb.inject` for ambient routing headers or legacy migration.
 
 ## Out-of-boundary threats
 
-Keeping real secrets in the proxy stops guest code from reading or exfiltrating them directly, but three upstream risks remain outside what a proxy can prevent (spec §3.4, §9.1–9.2):
+Keeping real secrets in the proxy stops sandboxed code from reading or exfiltrating them directly, but three upstream risks remain outside what a proxy can prevent (spec §3.4, §9.1–9.2):
 
-1. **Authorized-endpoint abuse within TTL.** Compromised guest code can still call endpoints a grant allows (burning inference quota or pushing to an allowed branch) until `expires_at` or revocation.
+1. **Authorized-endpoint abuse within TTL.** Compromised code in the sandbox can still call endpoints a grant allows (burning inference quota or pushing to an allowed branch) until `expires_at` or revocation.
 2. **Header-reflecting upstreams.** If an allowed upstream echoes request headers back in its response body (such as a debug `/echo` endpoint), the substituted secret is reflected straight back into the sandbox.
-3. **Credential-minting upstreams.** If an allowed API token can mint a new long-lived PAT, service-account key, or presigned URL returned in the response body, guest code can exfiltrate the minted credential.
+3. **Credential-minting upstreams.** If an allowed API token can mint a new long-lived PAT, service-account key, or presigned URL returned in the response body, sandboxed code can exfiltrate the minted credential.
 
 Narrow upstream token scopes combined with explicit `scb.l7_rules` `deny` rules on token-minting or debug paths mitigate (2) and (3).
 
@@ -81,4 +81,4 @@ Narrow upstream token scopes combined with explicit `scb.l7_rules` `deny` rules 
 
 Because placeholders are opaque tokens bound to live proxy grants rather than raw secrets, pausing or snapshotting VM disk or RAM never writes real credentials into snapshot storage.
 
-Restored and forked sandboxes MUST start with an empty `active_grants` set (spec §7.4) so cloned VMs cannot inherit live API access. For an authorized resume without restarting guest processes, the host runtime can record the non-sensitive `placeholder` string in trusted snapshot metadata and pass it explicitly when re-admitting fresh grants on resume.
+Restored and forked sandboxes MUST start with an empty `active_grants` set (spec §7.4) so cloned VMs cannot inherit live API access. For an authorized resume without restarting sandbox processes, the Sandbox Runtime (or control plane) can record the non-sensitive `placeholder` string in trusted snapshot metadata and pass it explicitly when re-admitting fresh grants on resume.

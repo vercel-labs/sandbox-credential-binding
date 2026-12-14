@@ -5,8 +5,8 @@ description: Placement quick-reference, Authoring vs. Resolved Grants, L7 allow/
 
 SCB separates a **Credential Profile** (secret-free JSON you can commit to git) from a **two-layer Credential Grant**:
 
-1. **Authoring Grant (Host-facing):** Binds a profile (by registered `profile-id` or inline object) to secret material (`ref` URI or `inline` value) plus an explicit `expires_at` timestamp.
-2. **Resolved Proxy Grant (Proxy-facing):** Produced by the trusted host runtime after resolving external secret references and minting ≥128-bit placeholders (**22 unpadded base64url chars** or **32 lowercase hex chars**, spec §5.1). Only self-contained in-memory grants ever reach the egress proxy.
+1. **Authoring Grant (Runtime / Control-plane-facing):** Binds a profile (by registered `profile-id` or inline object) to secret material (`ref` URI or `inline` value) plus an explicit `expires_at` timestamp.
+2. **Resolved Proxy Grant (Proxy-facing):** Produced by the Sandbox Runtime (outside the sandbox) after resolving external secret references and minting ≥128-bit placeholders (**22 unpadded base64url chars** or **32 lowercase hex chars**, spec §5.1). Only self-contained in-memory grants ever reach the egress proxy.
 
 Machine-readable Draft 2020-12 JSON Schemas live in [`schema/v0.1/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/schema/v0.1) (`profile.schema.json`, `authoring-grant.schema.json`, and `resolved-grant.schema.json`), paired with a zero-dependency TypeScript validator and placeholder minter in [`packages/scb-core/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/scb-core).
 
@@ -30,11 +30,11 @@ Per-endpoint `credentials: ["id"]` optionally restricts a multi-credential profi
 
 ## Authoring vs. resolved grants
 
-Suppose a host runtime binds `github-repo-readonly` (full profile below) to a secret in 1Password.
+Suppose a Sandbox Runtime binds `github-repo-readonly` (full profile below) to a secret in 1Password.
 
 ### Authoring grant
 
-Submitted to the trusted host runtime with an external secret reference:
+Submitted to the Sandbox Runtime with an external secret reference (`ref` URI schemes and upstream secret fetching, caching, or OAuth refresh are runtime-defined; SCB standardizes the grant shape and the proxy's atomic grant-replacement contract):
 
 ```json
 {
@@ -53,7 +53,7 @@ Submitted to the trusted host runtime with an external secret reference:
 
 ### Resolved proxy grant
 
-Installed on the egress proxy after the host runtime resolves `op://`, mints a 128-bit placeholder (32 hex chars below), and injects `GH_TOKEN`/`GITHUB_TOKEN` into the sandbox:
+Installed on the egress proxy after the Sandbox Runtime resolves `op://`, mints a 128-bit placeholder (32 hex chars below), and injects `GH_TOKEN`/`GITHUB_TOKEN` into the sandbox:
 
 ```json
 {
@@ -154,7 +154,7 @@ This example uses `header` (`prefix`) with `scb.l7_rules` `allow`/`deny` precede
 
 Combining `placeholder`, `inject`, and live OAuth rotation in SCB v0.1 starts with grant-level `mode`:
 
-- **`mode: "placeholder"` (`scb.core`):** Guest carries a placeholder in env/files; proxy substitutes only when presented in the declared slot.
+- **`mode: "placeholder"` (`scb.core`):** The sandbox carries a placeholder in env/files; the proxy substitutes only when presented in the declared slot.
 - **`mode: "inject"` (`scb.inject`):** Proxy stamps the declared header unconditionally on matching requests—useful for ambient routing headers like `x-vercel-ai-gateway-team` that client SDKs do not send. In `inject` mode, each bound credential must declare **exactly one** placement of kind `authorization`, `header`, or `query`; two `inject` grants overlapping on the same `(host, port)` and **same wire slot** are rejected at admission with `scb_grant_conflict` ([`SCB-17`](/docs/conformance#SCB-17)).
 
 Combining a `placeholder` grant (`Authorization: Bearer`) and an `inject` grant (`x-vercel-ai-gateway-team`) on `ai-gateway.vercel.sh:443` creates no slot conflict:
@@ -217,8 +217,8 @@ Combining a `placeholder` grant (`Authorization: Bearer`) and an `inject` grant 
 
 Control-plane rotation ([`SCB-10`](/docs/conformance#SCB-10), spec §5.2 & §7.2) relies on three rules:
 
-1. **Persist the placeholder mapping.** Store (`sandbox_id`, `grant_id`, `credential_id`) mapped to `placeholder` in trusted host state so rotation re-submits the exact same placeholder without changing guest env.
-2. **Clamp `expires_at`.** If the upstream OAuth token expires sooner than the Authoring Grant's `expires_at`, the host runtime MUST clamp the Resolved Proxy Grant's `expires_at` to `min(requested, upstream)`.
+1. **Persist the placeholder mapping.** Store (`sandbox_id`, `grant_id`, `credential_id`) mapped to `placeholder` in trusted control-plane state so rotation re-submits the exact same placeholder without changing sandbox env.
+2. **Clamp `expires_at`.** If the upstream OAuth token expires sooner than the Authoring Grant's `expires_at`, the Sandbox Runtime MUST clamp the Resolved Proxy Grant's `expires_at` to `min(requested, upstream)`.
 3. **Update atomically without widening scope.** Re-admitting the same `grant_id` with identical or narrower endpoints and rules swaps the secret and extends TTL; if validation fails, the existing active grant stays in place until its original expiry.
 
 ---

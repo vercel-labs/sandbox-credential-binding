@@ -183,7 +183,7 @@ const deliverables = [
   {
     num: "02",
     name: "Two-Layer Grant",
-    note: "Host-facing refs separated from in-memory proxy grants with hard TTLs.",
+    note: "Runtime-facing refs separated from in-memory proxy grants with hard TTLs.",
   },
   {
     num: "03",
@@ -212,8 +212,8 @@ export const StackCutaway = () => (
       <div className="min-w-0">
         <StandardGrid items={upstreamStandards} />
         <p className="mt-2.5 text-xs leading-5 text-pretty text-gray-900">
-          Runs on the trusted host or control plane to authenticate users, mint short-lived tokens,
-          or fetch vault secrets before binding a grant.
+          Runs outside the sandbox (control plane or local runtime) to authenticate users, mint
+          short-lived tokens, or fetch vault secrets before binding a grant.
         </p>
       </div>
     </div>

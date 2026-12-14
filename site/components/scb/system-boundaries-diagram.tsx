@@ -14,7 +14,7 @@ const handoffSteps = [
   {
     num: "03",
     edge: "Runtime -> Sandbox",
-    detail: "Ephemeral guest CA PEM + placeholder env / templated files[]",
+    detail: "Ephemeral per-sandbox CA PEM + placeholder env / templated files[]",
   },
   {
     num: "04",
@@ -39,7 +39,7 @@ export const SystemBoundariesDiagram = () => (
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-4 font-semibold tracking-wider text-green-900 uppercase">
             <ShieldCheck className="size-3.5 shrink-0" />
-            Trusted Host Side (Outside Sandbox)
+            Trusted Side (Outside Sandbox)
           </span>
           <span className="bg-green-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-medium whitespace-nowrap text-green-1000 uppercase">
             Real secrets live here only
@@ -73,7 +73,7 @@ export const SystemBoundariesDiagram = () => (
               <span>02 · Sandbox Runtime</span>
             </div>
             <div className="mt-1 text-xs leading-5 font-semibold text-gray-1000">
-              Host Orchestrator
+              Runtime / Control Plane
             </div>
             <p className="mt-1 font-mono text-[10px] leading-4 text-pretty text-gray-900">
               Resolves refs, mints 128-bit placeholders, renders env/files[]

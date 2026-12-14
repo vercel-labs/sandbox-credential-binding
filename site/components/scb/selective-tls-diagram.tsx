@@ -3,7 +3,7 @@ const lanes = [
     num: "LANE 01",
     host: "api.github.com:443",
     classification: "Bound host (active grant: gr-github)",
-    proxyAction: "TLS terminated via per-sandbox guest CA",
+    proxyAction: "TLS terminated via per-sandbox CA",
     resultBadge: "200 · Substituted",
     tone: "emerald" as const,
     detail:
@@ -27,7 +27,7 @@ const lanes = [
     resultBadge: "Encrypted TCP tunnel",
     tone: "neutral" as const,
     detail:
-      "Proxy never terminates TLS, so certificate pinning stays intact. Even if guest code sends a placeholder here, no real secret bytes cross the wire.",
+      "Proxy never terminates TLS, so certificate pinning stays intact. Even if sandbox code sends a placeholder here, no real secret bytes cross the wire.",
   },
 ];
 

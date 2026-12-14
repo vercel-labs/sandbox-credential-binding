@@ -141,10 +141,10 @@ cd packages/scb-core && node --test test/*.test.mjs
 
 ### Rust reference harness
 
-In `vercel-labs/local-sandbox`, the `local-sandbox-scb` harness runs all 21 JSON vectors (`SCB-01`–`SCB-19` verified end-to-end; `SCB-20`–`SCB-21` verified to fail closed with `scb_unsupported`):
+In [`vercel-labs/guest-sandbox`](https://github.com/vercel-labs/guest-sandbox), the `guest-sandbox-scb` harness runs all 21 JSON vectors (`SCB-01`–`SCB-19` verified end-to-end; `SCB-20`–`SCB-21` verified to fail closed with `scb_unsupported`):
 
 ```sh
-cargo test -p local-sandbox-scb --test conformance
+cargo test -p guest-sandbox-scb --test conformance
 ```
 
 ### Custom proxy harness
@@ -163,7 +163,7 @@ Existing sandbox proxies can adopt SCB incrementally, starting with `scb.core`, 
 
 | Implementation                                                  | Target Capabilities                                                                                 | Alignment Notes                                                                                                                                  |
 | --------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **`local-sandbox`** (`local-sandbox-scb` + `local-sandbox-net`) | `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, `scb.query`                         | Pure-Rust reference implementation passing `SCB-01`–`SCB-19` and returning `scb_unsupported` for `SCB-20`–`SCB-21`.                              |
+| **`guest-sandbox`** (`guest-sandbox-scb` + `guest-sandbox-net`) | `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, `scb.query`                         | Pure-Rust reference implementation passing `SCB-01`–`SCB-19` and returning `scb_unsupported` for `SCB-20`–`SCB-21`.                              |
 | **OpenShell Supervisor Proxy**                                  | `scb.core`, `scb.l7_rules`, `scb.basic_username`, `scb.query`, `scb.path_template`, `scb.aws_sigv4` | Already implements selective TLS, Basic/query/path/SigV4, and L7 rules; verify `SCB-11` (disable default body guard) and `SCB-15` orthogonality. |
-| **Docker Sandboxes (`sbx`)**                                    | `scb.core`                                                                                          | Already implements host-resolved secret refs and header substitution; verify `SCB-02` and `SCB-04`–`SCB-12`.                                     |
+| **Docker Sandboxes (`sbx`)**                                    | `scb.core`                                                                                          | Already implements runtime-resolved secret refs and header substitution; verify `SCB-02` and `SCB-04`–`SCB-12`.                                  |
 | **Edge / Worker Egress Proxies**                                | `scb.core`, `scb.inject`                                                                            | Lightweight proxies can implement only `scb.core` (+ `scb.inject`) and fail closed with `scb_unsupported` on unsupported profiles.               |

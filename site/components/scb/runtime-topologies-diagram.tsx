@@ -46,7 +46,7 @@ export const RuntimeTopologiesDiagram = () => (
             Single Authoring Layer
           </div>
           <div className="mt-0.5 text-sm leading-5 font-semibold">
-            Host Orchestrator / Control Plane
+            Sandbox Runtime / Control Plane
           </div>
         </div>
         <div className="flex flex-wrap gap-1.5 font-mono text-[10px] leading-4">

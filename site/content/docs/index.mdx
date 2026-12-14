@@ -5,7 +5,7 @@ description: Why Sandbox Credential Binding exists, what it specifies, and what 
 
 MicroVMs, containers, and hosted sandboxes keep code off the host OS, but autonomous agents, build pipelines, and CLIs running inside them still need access to GitHub, package registries, model gateways, and internal APIs.
 
-Putting real API keys or OAuth tokens into environment variables (`GITHUB_TOKEN`, `OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`) undermines that boundary even when no attacker is involved: a long-running agent can take irreversible write actions outside its intended scope, print a token into logs, freeze it into a VM snapshot, or break mid-session when a short-lived OAuth token expires—and if prompt injection or a compromised dependency does run, any process in the guest can read `/proc/self/environ` and exfiltrate the raw secret.
+Putting real API keys or OAuth tokens into environment variables (`GITHUB_TOKEN`, `OPENAI_API_KEY`) or mounted files (`~/.netrc`, `~/.npmrc`) undermines that boundary even when no attacker is involved: a long-running agent can take irreversible write actions outside its intended scope, print a token into logs, freeze it into a VM snapshot, or break mid-session when a short-lived OAuth token expires—and if prompt injection or a compromised dependency does run, any process in the sandbox can read `/proc/self/environ` and exfiltrate the raw secret.
 
 <ProblemDiagram />
 
@@ -15,9 +15,9 @@ Several sandbox runtimes and secret managers have ended up building the same pat
 
 1. Keep real credentials outside the sandbox.
 2. Put an opaque, per-sandbox placeholder in standard env vars or templated config files so tools like `git`, `gh`, `curl`, and `npm` keep working without changes.
-3. Terminate HTTPS for bound hosts at an external egress proxy—using an ephemeral per-sandbox CA trusted inside the guest—so the proxy can check each request and swap in the real secret before forwarding it upstream.
+3. Terminate HTTPS for bound hosts at an external egress proxy—using an ephemeral per-sandbox CA trusted inside the sandbox—so the proxy can check each request and swap in the real secret before forwarding it upstream.
 
-The idea is simple, but the wire details are easy to get wrong in subtle, incompatible ways: decoding HTTP Basic auth when upstream tokens contain `:`, normalizing RFC 3986 paths (`%2e%2e`, `%2f`, backslashes), rejecting a placeholder replayed to another bound host, cutting off expired grants on open keep-alive or HTTP/2 connections, rotating short-lived OAuth tokens without restarting guest processes, and leaving LLM request bodies alone.
+The idea is simple, but the wire details are easy to get wrong in subtle, incompatible ways: decoding HTTP Basic auth when upstream tokens contain `:`, normalizing RFC 3986 paths (`%2e%2e`, `%2f`, backslashes), rejecting a placeholder replayed to another bound host, cutting off expired grants on open keep-alive or HTTP/2 connections, rotating short-lived OAuth tokens without restarting sandbox processes, and leaving LLM request bodies alone.
 
 **Sandbox Credential Binding (SCB)** defines the small contract needed so profiles, runtimes, secret stores, and proxies agree on those rules and can verify them against a shared conformance suite.
 
@@ -33,7 +33,7 @@ The idea is simple, but the wire details are easy to get wrong in subtle, incomp
     it leaves out of scope.
   </Card>
   <Card title="Architecture" href="/docs/architecture">
-    Trust boundaries, selective TLS, guest CA isolation, grant lifecycles, and VM snapshot safety.
+    Trust boundaries, selective TLS, per-sandbox CA isolation, grant lifecycles, and VM snapshot safety.
   </Card>
   <Card title="Profiles & Grants" href="/docs/profiles-and-grants">
     Placement quick-reference, Authoring vs. Resolved Grants, L7 allow/deny rules, and live OAuth

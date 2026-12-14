@@ -76,7 +76,7 @@ const scenarios: Scenario[] = [
       { name: "Accept", value: "application/vnd.github+json" },
     ],
     checks: [
-      { label: "TLS & SNI == Host", detail: "api.github.com:443 (guest CA)", pass: true },
+      { label: "TLS & SNI == Host", detail: "api.github.com:443 (per-sandbox CA)", pass: true },
       { label: "Slot & Grant Match", detail: "gr-github · authorization(bearer)", pass: true },
       { label: "Grant Lifetime", detail: "expires_at valid · not revoked", pass: true },
       { label: "Wire Action", detail: "Substitute secret, preserve scheme casing", pass: true },
@@ -100,8 +100,8 @@ const scenarios: Scenario[] = [
     shortLabel: "Git Basic",
     capability: "scb.core",
     summary:
-      "Host templates ~/.git-credentials with the placeholder; proxy decodes RFC 7617 Basic auth, preserves the username and ':' in secrets, and re-encodes.",
-    guestConfigLabel: "~/.git-credentials (host files[])",
+      "Runtime templates ~/.git-credentials with the placeholder; proxy decodes RFC 7617 Basic auth, preserves the username and ':' in secrets, and re-encodes.",
+    guestConfigLabel: "~/.git-credentials (runtime files[])",
     guestEnv: "https://x-access-token:scb_ph_v1_4d91a0e8c2b73f6510a2b4c6d8e0f123@github.com",
     guestCommand: "$ git fetch origin main",
     guestScheme: "HTTPS",
@@ -118,7 +118,7 @@ const scenarios: Scenario[] = [
       },
     ],
     checks: [
-      { label: "TLS & SNI == Host", detail: "github.com:443 (guest CA)", pass: true },
+      { label: "TLS & SNI == Host", detail: "github.com:443 (per-sandbox CA)", pass: true },
       { label: "RFC 7617 Split", detail: 'first ":" -> user="x-access-token"', pass: true },
       {
         label: "Grant Lifetime",
@@ -146,7 +146,7 @@ const scenarios: Scenario[] = [
     shortLabel: "OAuth Rotation",
     capability: "scb.core",
     summary:
-      "Host refreshes a short-lived OAuth token (RFC 6749 §6 / RFC 8693) and updates proxy RAM under the same grant_id and placeholder without restarting guest processes.",
+      "Runtime refreshes a short-lived OAuth token (RFC 6749 §6 / RFC 8693) and updates proxy RAM under the same grant_id and placeholder without restarting sandbox processes.",
     guestConfigLabel: "$ env",
     guestEnv: "AI_GATEWAY_API_KEY=scb_ph_v1_4d91a0e8c2b73f6510a2b4c6d8e0f123",
     guestCommand: "POST /v1/chat/completions\n# long-lived agent process",
@@ -163,10 +163,10 @@ const scenarios: Scenario[] = [
       },
     ],
     checks: [
-      { label: "TLS & SNI == Host", detail: "ai-gateway.vercel.sh:443 (guest CA)", pass: true },
+      { label: "TLS & SNI == Host", detail: "ai-gateway.vercel.sh:443 (per-sandbox CA)", pass: true },
       { label: "Grant Identity", detail: "gr-ai-gw · same placeholder preserved", pass: true },
       {
-        label: "Host Token Refresh",
+        label: "Control-Plane Token Refresh",
         detail: "RFC 6749 §6 / RFC 8693 rotated in-memory",
         pass: true,
       },
@@ -189,7 +189,7 @@ const scenarios: Scenario[] = [
       rotatedExpiry: "2026-12-09T00:00:00Z",
     },
     invariant:
-      "Short-lived OAuth tokens rotate on the host while long-lived guest processes keep their original env.",
+      "Short-lived OAuth tokens rotate outside the sandbox while long-lived sandbox processes keep their original env.",
   },
   {
     id: "SCB-11",
@@ -214,7 +214,7 @@ const scenarios: Scenario[] = [
     ],
     guestBody: '{"input":"env showed GITHUB_TOKEN=scb_ph_v1_7f3c9a2e…"}',
     checks: [
-      { label: "TLS & SNI == Host", detail: "ai-gateway.vercel.sh:443 (guest CA)", pass: true },
+      { label: "TLS & SNI == Host", detail: "ai-gateway.vercel.sh:443 (per-sandbox CA)", pass: true },
       {
         label: "Auth Header Slots",
         detail: "Standard auth headers + declared grant slots checked",

@@ -986,6 +986,82 @@ describe("lowering, composition, tombstones, and Probe #2 safety invariants", ()
     });
     assert.equal(tombRes.ok, false);
     assert.equal(tombRes.error, "scb_grant_conflict");
+
+    // Distinct placeholders that differ only in casing on the same Authorization
+    // host must NOT falsely collide (only the scheme token is case-insensitive).
+    const upperPh = makeGrant({
+      grant_id: "gr-upper",
+      profile: {
+        ...makeGrant().profile,
+        credentials: [
+          {
+            id: "token",
+            env: ["TOK_UPPER"],
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_AAAAAAAAAAAAAAAAAAAAAA",
+          secret: { kind: "inline", value: "SECRET_UPPER" },
+        },
+      },
+    });
+    const lowerPh = makeGrant({
+      grant_id: "gr-lower",
+      profile: {
+        ...makeGrant().profile,
+        credentials: [
+          {
+            id: "token",
+            env: ["TOK_LOWER"],
+            placements: [{ kind: "authorization", scheme: "Bearer" }],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "SECRET_LOWER" },
+        },
+      },
+    });
+    const caseDistinctRes = lowerScbGrantsToNetworkPolicy([upperPh, lowerPh], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(caseDistinctRes.ok, true);
+
+    // Cross-grant placeholder/secret overlap (including mixed inject/placeholder)
+    // fails closed during lowering without leaking secrets in reasons.
+    const crossSecretInject = makeGrant({
+      grant_id: "gr-inj-cross",
+      mode: "inject",
+      profile: {
+        ...makeGrant().profile,
+        endpoints: [{ host: "inject.example.test", port: 443 }],
+      },
+      bindings: {
+        token: { secret: { kind: "inline", value: "SUPER_SECRET_INJECT_123456" } },
+      },
+    });
+    const crossSecretPh = makeGrant({
+      grant_id: "gr-ph-cross",
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_SUPER_SECRET_INJECT_123456",
+          secret: { kind: "inline", value: "other-secret-value" },
+        },
+      },
+    });
+    const crossLeakRes = lowerScbGrantsToNetworkPolicy(
+      [crossSecretInject, crossSecretPh],
+      { placeholderStrategy: "match-headers", nowMs: NOW_MS },
+    );
+    assert.equal(crossLeakRes.ok, false);
+    assert.equal(crossLeakRes.error, "scb_invalid_grant");
+    assert.equal(JSON.stringify(crossLeakRes).includes("SUPER_SECRET_INJECT"), false);
   });
 
   it("handles Object.prototype host names safely and orders inherited wildcard response rules by specificity", () => {

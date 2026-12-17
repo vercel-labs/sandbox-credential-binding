@@ -19,6 +19,7 @@ export type HeaderSlotDescriptor = {
   readonly canonicalName: string;
   readonly wireName: string;
   readonly placementKind: ScbHeaderLikePlacement["kind"];
+  readonly canonicalWirePrefix: string;
   formatSecret(secretValue: string): string;
   buildMatcher(placeholder: string): NetworkPolicyKeyValueMatcher;
 };
@@ -48,6 +49,7 @@ export function describeHeaderPlacement(
       canonicalName: "authorization",
       wireName: "Authorization",
       placementKind: "authorization",
+      canonicalWirePrefix: `${scheme.toLowerCase()} `,
       formatSecret: (secretValue) => `${wireScheme} ${secretValue}`,
       buildMatcher: (placeholder) => ({
         key: { regex: "^(?i:authorization)$" },
@@ -64,6 +66,7 @@ export function describeHeaderPlacement(
     canonicalName: name.toLowerCase(),
     wireName: name,
     placementKind: "header",
+    canonicalWirePrefix: prefix,
     formatSecret: (secretValue) => `${prefix}${secretValue}`,
     buildMatcher: (placeholder) => ({
       key: { regex: `^(?i:${escapeRe2(name)})$` },

@@ -385,7 +385,8 @@ export function normalizeGrants(
   tombstones: readonly LowerTombstone[] | undefined,
   nowMs: number,
 ): NormalizeResult {
-  const usedPlaceholders = new Set<string>();
+  const usedPlaceholders = new Map<string, string>();
+  const usedSecrets = new Map<string, string>();
   const usedGrantIds = new Set<string>();
   const usedEnv = new Map<string, string>();
   const usedFilePaths = new Map<string, string>();
@@ -411,6 +412,23 @@ export function normalizeGrants(
             `Unexpected unresolved secret for grant "${grant.grant_id}" credential "${cred.id}"`,
           );
         }
+        for (const [prevPh, prevPhGrant] of usedPlaceholders.entries()) {
+          if (
+            prevPhGrant !== grant.grant_id &&
+            (prevPh === rawBinding.secret.value ||
+              rawBinding.secret.value.includes(prevPh) ||
+              prevPh.includes(rawBinding.secret.value))
+          ) {
+            return {
+              ok: false,
+              error: "scb_invalid_grant",
+              reasons: [
+                `placeholder in grant "${prevPhGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+              ],
+            };
+          }
+        }
+        usedSecrets.set(rawBinding.secret.value, grant.grant_id);
         injectBindings.push({
           grantId: grant.grant_id,
           credential: cred,
@@ -465,7 +483,39 @@ export function normalizeGrants(
           ],
         };
       }
-      usedPlaceholders.add(placeholder);
+      for (const [prevSecret, prevSecretGrant] of usedSecrets.entries()) {
+        if (
+          placeholder === prevSecret ||
+          prevSecret.includes(placeholder) ||
+          placeholder.includes(prevSecret)
+        ) {
+          return {
+            ok: false,
+            error: "scb_invalid_grant",
+            reasons: [
+              `placeholder in grant "${grant.grant_id}" overlaps secret material from grant "${prevSecretGrant}" (§3.2.1, §5.1)`,
+            ],
+          };
+        }
+      }
+      for (const [prevPh, prevPhGrant] of usedPlaceholders.entries()) {
+        if (
+          prevPhGrant !== grant.grant_id &&
+          (prevPh === rawBinding.secret.value ||
+            rawBinding.secret.value.includes(prevPh) ||
+            prevPh.includes(rawBinding.secret.value))
+        ) {
+          return {
+            ok: false,
+            error: "scb_invalid_grant",
+            reasons: [
+              `placeholder in grant "${prevPhGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+            ],
+          };
+        }
+      }
+      usedPlaceholders.set(placeholder, grant.grant_id);
+      usedSecrets.set(rawBinding.secret.value, grant.grant_id);
 
       if (cred.env) {
         for (const envName of cred.env) {
@@ -529,7 +579,7 @@ export function normalizeGrants(
 
   const tombRes = validateAndNormalizeTombstones(
     tombstones,
-    usedPlaceholders,
+    new Set(usedPlaceholders.keys()),
     usedGrantIds,
     activeHosts,
   );
@@ -629,15 +679,9 @@ export function checkCompositionConflicts(
     slot: HeaderSlotDescriptor,
     placeholder: string,
   ): string => {
-    const matcher = slot.buildMatcher(placeholder);
-    const val = matcher.value;
-    if (val && "exact" in val && typeof val.exact === "string") {
-      return `${host}::${slot.canonicalName}::exact::${val.exact}`;
-    }
-    if (val && "regex" in val && typeof val.regex === "string") {
-      return `${host}::${slot.canonicalName}::regex::${val.regex.toLowerCase()}`;
-    }
-    return `${host}::${slot.canonicalName}::raw::${placeholder}`;
+    // Only the Authorization scheme prefix is case-insensitive; the placeholder
+    // token itself is case-sensitive, so preserve placeholder casing here.
+    return `${host}::${slot.canonicalName}::${slot.canonicalWirePrefix}${placeholder}`;
   };
 
   const recordHostMode = (host: string, mode: ScbGrantMode): void => {

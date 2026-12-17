@@ -4,6 +4,7 @@ import { cacheLife } from "next/cache";
 import type { NextRequest } from "next/server";
 import { title } from "@/geistdocs";
 import { config } from "@/lib/geistdocs/config";
+import { i18n } from "@/lib/geistdocs/i18n";
 import { absoluteUrl } from "@/lib/geistdocs/site-url";
 import { source } from "@/lib/geistdocs/source";
 
@@ -49,6 +50,9 @@ const getFeed = async (lang: string) => {
 
 export const GET = async (_req: NextRequest, { params }: RouteContext<"/[lang]/rss.xml">) => {
   const { lang } = await params;
+  if (!i18n.languages.includes(lang)) {
+    return new Response("Not found", { status: 404 });
+  }
   const rss = await getFeed(lang);
 
   return new Response(rss, {

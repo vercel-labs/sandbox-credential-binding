@@ -7,7 +7,11 @@
 //   - severity: "warning" for missing SCB error signals or wire-casing fidelity
 //     where secret confidentiality is preserved by construction
 
-import { asciiCompare, type NormalizedGrant } from "./normalize.ts";
+import {
+  asciiCompare,
+  type NormalizedGrant,
+  type NormalizedTombstone,
+} from "./normalize.ts";
 import type { LoweredDegradation, LoweredDegradationCode } from "./types.ts";
 
 type DegradationBucket = {
@@ -52,6 +56,8 @@ function record(
  */
 export function collectDegradations(
   grants: readonly NormalizedGrant[],
+  tombstones: readonly NormalizedTombstone[] = [],
+  hasOuterPathDenyRules: boolean = false,
 ): LoweredDegradation[] {
   const map = new Map<string, DegradationBucket>();
 
@@ -171,9 +177,13 @@ export function collectDegradations(
       });
     }
 
-    // Per-endpoint L7 allow-rule path canonicalization degradation.
+    // Per-endpoint L7 allow-rule path canonicalization degradation (also emit
+    // when an unguarded grant is composed behind outer path-scoped response
+    // denials that v5 matches on raw, uncanonicalized paths).
+    let emittedPathDegradation = false;
     for (const endpoint of grant.endpoints) {
       if (endpoint.allowRules.length > 0) {
+        emittedPathDegradation = true;
         record(map, {
           conformanceId: "SCB-16",
           code: "raw_path_no_canonicalization",
@@ -184,6 +194,41 @@ export function collectDegradations(
             "Path globs on @vercel/sandbox@5.1.0 are advisory against adversarial guest code: double slashes (//), %2e%2e, %2f, and backslashes bypass path matchers. Only host and HTTP method are hard boundaries on NetworkPolicy.",
         });
       }
+    }
+    if (!emittedPathDegradation && hasOuterPathDenyRules && !grant.expired) {
+      record(map, {
+        conformanceId: "SCB-16",
+        code: "raw_path_no_canonicalization",
+        severity: "high",
+        confidentiality: "degraded",
+        grantId,
+        message:
+          "Outer basePolicy path-scoped response rules on @vercel/sandbox@5.1.0 match raw paths without canonicalization; double slashes (//), %2e%2e, %2f, or backslashes can bypass outer path denials and still reach SCB credential transforms.",
+      });
+    }
+  }
+
+  for (const tombstone of tombstones) {
+    if (tombstone.reason === "expired") {
+      record(map, {
+        conformanceId: "SCB-08",
+        code: "ttl_expiry_timer_based",
+        severity: "high",
+        confidentiality: "degraded",
+        grantId: tombstone.grantId,
+        message:
+          "TTL cutoff relies on control-plane reconciliation calling sandbox.update({ networkPolicy }); updates apply to new connections only and do not expire already-open HTTP/1.1 or HTTP/2 connections. Rely on upstream token TTL or sandbox.stop() for hard cutoff.",
+      });
+    } else {
+      record(map, {
+        conformanceId: "SCB-09",
+        code: "revocation_policy_rewrite",
+        severity: "high",
+        confidentiality: "degraded",
+        grantId: tombstone.grantId,
+        message:
+          "sandbox.update({ networkPolicy }) does not close or re-evaluate open HTTP/1.1 or HTTP/2 connections; revoking a compromised grant requires sandbox.stop() or revoking the token upstream.",
+      });
     }
   }
 

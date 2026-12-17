@@ -10,7 +10,11 @@
 //      `(method, path)` match so same-host multi-credential grants sharing
 //      identical allowRules collapse into one transform rule).
 
-import { hostPatternCovers, hostsOverlap } from "../../scb-core/src/index.ts";
+import {
+  hostPatternCovers,
+  hostsOverlap,
+  isValidHostPattern,
+} from "../../scb-core/src/index.ts";
 import { asciiCompare } from "./normalize.ts";
 import type {
   NetworkPolicy,
@@ -19,24 +23,182 @@ import type {
   NetworkPolicyRule,
 } from "./types.ts";
 
-function cloneBaseAllow(
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isValidOuterHostKey(host: string): boolean {
+  return host === "*" || isValidHostPattern(host);
+}
+
+function setSafeProp<T>(obj: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(obj, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function cloneBaseAllowMap(
   basePolicy: NetworkPolicyObject,
-): Record<string, NetworkPolicyRule[]> {
-  const out: Record<string, NetworkPolicyRule[]> = {};
+): Map<string, NetworkPolicyRule[]> {
+  const out = new Map<string, NetworkPolicyRule[]>();
   if (Array.isArray(basePolicy.allow)) {
     for (const host of basePolicy.allow) {
-      out[host] = [];
+      out.set(host, []);
     }
-  } else if (basePolicy.allow && typeof basePolicy.allow === "object") {
+  } else if (isPlainObject(basePolicy.allow)) {
     for (const [host, rules] of Object.entries(basePolicy.allow)) {
-      out[host] = [...rules];
+      out.set(host, [...(rules as NetworkPolicyRule[])]);
     }
   }
   return out;
 }
 
+/**
+ * Fail-closed runtime validation of `options.basePolicy` so string typos (e.g.
+ * `"deny_all"`), `null`, invalid allow-list host keys (uppercase, trailing dot,
+ * or non-array rule entries), or malformed structures cannot silently widen or
+ * crash policy composition.
+ */
+export function validateBasePolicyOption(
+  basePolicy: unknown,
+): { ok: true } | { ok: false; reasons: string[] } {
+  if (
+    basePolicy === undefined ||
+    basePolicy === "allow-all" ||
+    basePolicy === "deny-all"
+  ) {
+    return { ok: true };
+  }
+  if (!isPlainObject(basePolicy)) {
+    return {
+      ok: false,
+      reasons: [
+        `invalid basePolicy (${typeof basePolicy === "string" ? JSON.stringify(basePolicy) : String(basePolicy)}); expected "allow-all", "deny-all", or a NetworkPolicyObject`,
+      ],
+    };
+  }
+  if (basePolicy.allow !== undefined) {
+    const seenLower = new Set<string>();
+    if (Array.isArray(basePolicy.allow)) {
+      for (let i = 0; i < basePolicy.allow.length; i += 1) {
+        const host = basePolicy.allow[i];
+        if (typeof host !== "string" || !isValidOuterHostKey(host)) {
+          return {
+            ok: false,
+            reasons: [
+              `basePolicy.allow[${i}]: invalid host pattern ${JSON.stringify(host)} (expected "*", lowercase DNS host, or *.label.label without trailing dot)`,
+            ],
+          };
+        }
+        const lower = host.toLowerCase();
+        if (seenLower.has(lower)) {
+          return {
+            ok: false,
+            reasons: [
+              `basePolicy.allow[${i}]: duplicate host pattern "${host}"`,
+            ],
+          };
+        }
+        seenLower.add(lower);
+      }
+    } else if (isPlainObject(basePolicy.allow)) {
+      for (const [host, rules] of Object.entries(basePolicy.allow)) {
+        if (!isValidOuterHostKey(host)) {
+          return {
+            ok: false,
+            reasons: [
+              `basePolicy.allow["${host}"]: invalid host pattern (expected "*", lowercase DNS host, or *.label.label without trailing dot)`,
+            ],
+          };
+        }
+        const lower = host.toLowerCase();
+        if (seenLower.has(lower)) {
+          return {
+            ok: false,
+            reasons: [
+              `basePolicy.allow["${host}"]: duplicate host pattern after normalization`,
+            ],
+          };
+        }
+        seenLower.add(lower);
+        if (!Array.isArray(rules)) {
+          return {
+            ok: false,
+            reasons: [
+              `basePolicy.allow["${host}"]: rules must be an array`,
+            ],
+          };
+        }
+      }
+    } else {
+      return {
+        ok: false,
+        reasons: ["basePolicy.allow: must be an array of host patterns or a host-to-rules map"],
+      };
+    }
+  }
+  return { ok: true };
+}
+
 function isResponseRule(rule: NetworkPolicyRule): boolean {
   return "response" in rule && rule.response !== undefined;
+}
+
+/**
+ * Returns true if any outer `basePolicy` response rule covering an active SCB
+ * host matches on `path` (meaning v5's raw-path matcher can be bypassed via
+ * `%2e%2e` or `//` while still reaching the SCB credential transform).
+ */
+export function hasOuterPathScopedResponseRules(
+  activeHosts: ReadonlySet<string>,
+  basePolicy: NetworkPolicy | undefined,
+): boolean {
+  if (
+    activeHosts.size === 0 ||
+    !basePolicy ||
+    typeof basePolicy !== "object"
+  ) {
+    return false;
+  }
+  const baseAllowMap = cloneBaseAllowMap(basePolicy);
+  for (const activeHost of activeHosts) {
+    for (const [outerKey, rules] of baseAllowMap.entries()) {
+      if (
+        outerKey !== activeHost &&
+        !hostPatternCovers(outerKey, activeHost)
+      ) {
+        continue;
+      }
+      if (
+        rules.some(
+          (rule) =>
+            isResponseRule(rule) && rule.match?.path !== undefined,
+        )
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function outerSpecificityCompare(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a === "*") return 1;
+  if (b === "*") return -1;
+  // More specific wildcard (more labels, e.g. *.sub.example.test) precedes
+  // broader wildcard (*.example.test).
+  const aWild = a.startsWith("*.");
+  const bWild = b.startsWith("*.");
+  if (!aWild && bWild) return -1;
+  if (aWild && !bWild) return 1;
+  const aDepth = a.split(".").length;
+  const bDepth = b.split(".").length;
+  if (aDepth !== bDepth) return bDepth - aDepth;
+  return asciiCompare(a, b);
 }
 
 function toSafeHeaderRecord(entries: ReadonlyMap<string, string>): Record<string, string> {
@@ -80,8 +242,8 @@ export function checkOuterPolicyCompatibility(
     return { ok: true };
   }
 
-  const baseAllowMap = cloneBaseAllow(basePolicy);
-  const baseAllowedPatterns = Object.keys(baseAllowMap).sort(asciiCompare);
+  const baseAllowMap = cloneBaseAllowMap(basePolicy);
+  const baseAllowedPatterns = [...baseAllowMap.keys()].sort(asciiCompare);
 
   if (!widenOuterPolicy) {
     const deniedHosts = sortedHosts.filter(
@@ -109,7 +271,7 @@ export function checkOuterPolicyCompatibility(
       if (!overlaps) {
         continue;
       }
-      const existing = baseAllowMap[outerKey] ?? [];
+      const existing = baseAllowMap.get(outerKey) ?? [];
       if (existing.some((rule) => !isResponseRule(rule))) {
         return {
           ok: false,
@@ -118,19 +280,19 @@ export function checkOuterPolicyCompatibility(
           ],
         };
       }
-      // If a wildcard SCB grant overlaps a narrower exact outer key that has
-      // response rules, exact-host precedence would keep the exact key separate
-      // and could split or shadow rules unpredictably.
+      // If a wildcard SCB grant overlaps a narrower outer key (even with empty
+      // rules `[]`), exact/narrower host keys exclusively shadow wildcards on
+      // @vercel/sandbox@5.1.0, silently bypassing SCB allow/catch-all/tombstone
+      // rules on that host.
       if (
         outerKey !== "*" &&
         outerKey !== activeHost &&
-        !hostPatternCovers(outerKey, activeHost) &&
-        existing.length > 0
+        !hostPatternCovers(outerKey, activeHost)
       ) {
         return {
           ok: false,
           reasons: [
-            `wildcard SCB host "${activeHost}" overlaps narrower outer basePolicy.allow["${outerKey}"] carrying rules; exact host keys take precedence over wildcards in @vercel/sandbox@5.1.0`,
+            `wildcard SCB host "${activeHost}" overlaps narrower outer basePolicy.allow["${outerKey}"]; exact/narrower host keys exclusively shadow wildcards in @vercel/sandbox@5.1.0 even when empty`,
           ],
         };
       }
@@ -193,13 +355,13 @@ export class HostRuleLayers {
    * every host that actually emits at least one rule. Never emits empty `[]`
    * host entries (which would shadow outer wildcard denials on v5).
    */
-  toLoweredHostRules(): Record<string, NetworkPolicyRule[]> {
+  toLoweredHostRulesMap(): Map<string, NetworkPolicyRule[]> {
     const allHosts = new Set<string>([
       ...this.matchHeaders.keys(),
       ...this.mergedInject.keys(),
     ]);
 
-    const out: Record<string, NetworkPolicyRule[]> = {};
+    const out = new Map<string, NetworkPolicyRule[]>();
     for (const host of [...allHosts].sort(asciiCompare)) {
       const rules: NetworkPolicyRule[] = [
         ...(this.matchHeaders.get(host) ?? []),
@@ -220,8 +382,16 @@ export class HostRuleLayers {
       }
 
       if (rules.length > 0) {
-        out[host] = rules;
+        out.set(host, rules);
       }
+    }
+    return out;
+  }
+
+  toLoweredHostRules(): Record<string, NetworkPolicyRule[]> {
+    const out: Record<string, NetworkPolicyRule[]> = {};
+    for (const [host, rules] of this.toLoweredHostRulesMap().entries()) {
+      setSafeProp(out, host, rules);
     }
     return out;
   }
@@ -236,26 +406,33 @@ export function composeNetworkPolicy(
   layers: HostRuleLayers,
   basePolicy: NetworkPolicy | undefined,
 ): NetworkPolicy {
+  const loweredHostRulesMap = layers.toLoweredHostRulesMap();
   const loweredHostRules = layers.toLoweredHostRules();
-  const hostCount = Object.keys(loweredHostRules).length;
+  const hostCount = loweredHostRulesMap.size;
 
   if (basePolicy === undefined) {
     return { allow: loweredHostRules };
   }
   if (basePolicy === "allow-all") {
-    return hostCount === 0
-      ? "allow-all"
-      : { allow: { "*": [], ...loweredHostRules } };
+    if (hostCount === 0) {
+      return "allow-all";
+    }
+    const allow: Record<string, NetworkPolicyRule[]> = {};
+    setSafeProp(allow, "*", []);
+    for (const [host, rules] of loweredHostRulesMap.entries()) {
+      setSafeProp(allow, host, rules);
+    }
+    return { allow };
   }
   if (basePolicy === "deny-all") {
     return hostCount === 0 ? "deny-all" : { allow: loweredHostRules };
   }
 
-  const baseAllow = cloneBaseAllow(basePolicy);
-  const baseAllowKeys = Object.keys(baseAllow).sort(asciiCompare);
+  const baseAllow = cloneBaseAllowMap(basePolicy);
+  const baseAllowKeys = [...baseAllow.keys()].sort(outerSpecificityCompare);
   const mergedKeys = new Set<string>([
-    ...baseAllowKeys,
-    ...Object.keys(loweredHostRules),
+    ...baseAllow.keys(),
+    ...loweredHostRulesMap.keys(),
   ]);
   const sortedKeys = [...mergedKeys].sort((a, b) => {
     if (a === "*") return -1;
@@ -265,10 +442,10 @@ export function composeNetworkPolicy(
 
   const composedAllow: Record<string, NetworkPolicyRule[]> = {};
   for (const key of sortedKeys) {
-    const scbRules = loweredHostRules[key] ?? [];
-    const existingRules = baseAllow[key] ?? [];
+    const scbRules = loweredHostRulesMap.get(key) ?? [];
+    const existingRules = baseAllow.get(key) ?? [];
     if (scbRules.length === 0) {
-      composedAllow[key] = existingRules;
+      setSafeProp(composedAllow, key, existingRules);
       continue;
     }
 
@@ -282,14 +459,14 @@ export function composeNetworkPolicy(
       if (outerKey === key || !hostPatternCovers(outerKey, key)) {
         continue;
       }
-      for (const rule of baseAllow[outerKey] ?? []) {
+      for (const rule of baseAllow.get(outerKey) ?? []) {
         if (isResponseRule(rule)) {
           outerResponseRules.push(rule);
         }
       }
     }
 
-    composedAllow[key] = [...outerResponseRules, ...scbRules];
+    setSafeProp(composedAllow, key, [...outerResponseRules, ...scbRules]);
   }
 
   const composed: NetworkPolicyObject = { allow: composedAllow };

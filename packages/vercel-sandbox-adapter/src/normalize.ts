@@ -3,6 +3,7 @@
 // composition conflict checks for @vercel/sandbox@5.1.0 first-match-wins.
 
 import {
+  canonicalizeGuestFilePath,
   hostsOverlap,
   isValidHostPattern,
   isValidPlaceholderValue,
@@ -185,6 +186,7 @@ function buildEndpoints<B extends ResolvedBinding>(
 function validateAndNormalizeTombstones(
   rawTombstones: readonly LowerTombstone[] | undefined,
   usedPlaceholders: Set<string>,
+  usedGrantIds: ReadonlySet<string>,
   activeHosts: Set<string>,
 ):
   | { ok: true; tombstones: NormalizedTombstone[] }
@@ -216,6 +218,15 @@ function validateAndNormalizeTombstones(
         ok: false,
         error: "scb_invalid_grant",
         reasons: [`${tPath}.grantId: must match SCB identifier grammar`],
+      };
+    }
+    if (usedGrantIds.has(raw.grantId)) {
+      return {
+        ok: false,
+        error: "scb_grant_conflict",
+        reasons: [
+          `${tPath}.grantId: tombstone grantId "${raw.grantId}" collides with an active grant`,
+        ],
       };
     }
     if (raw.reason !== "expired" && raw.reason !== "revoked") {
@@ -374,13 +385,16 @@ export function normalizeGrants(
   tombstones: readonly LowerTombstone[] | undefined,
   nowMs: number,
 ): NormalizeResult {
-  const usedPlaceholders = new Set<string>();
+  const usedPlaceholders = new Map<string, string>();
+  const usedSecrets = new Map<string, string>();
+  const usedGrantIds = new Set<string>();
   const usedEnv = new Map<string, string>();
   const usedFilePaths = new Map<string, string>();
   const activeHosts = new Set<string>();
   const normalized: NormalizedGrant[] = [];
 
   for (const grant of grants) {
+    usedGrantIds.add(grant.grant_id);
     const mode: ScbGrantMode = grant.mode ?? "placeholder";
     const expiresAtMs =
       grant.expires_at !== null ? Date.parse(grant.expires_at) : null;
@@ -398,6 +412,23 @@ export function normalizeGrants(
             `Unexpected unresolved secret for grant "${grant.grant_id}" credential "${cred.id}"`,
           );
         }
+        for (const [prevPh, prevPhGrant] of usedPlaceholders.entries()) {
+          if (
+            prevPhGrant !== grant.grant_id &&
+            (prevPh === rawBinding.secret.value ||
+              rawBinding.secret.value.includes(prevPh) ||
+              prevPh.includes(rawBinding.secret.value))
+          ) {
+            return {
+              ok: false,
+              error: "scb_invalid_grant",
+              reasons: [
+                `placeholder in grant "${prevPhGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+              ],
+            };
+          }
+        }
+        usedSecrets.set(rawBinding.secret.value, grant.grant_id);
         injectBindings.push({
           grantId: grant.grant_id,
           credential: cred,
@@ -452,7 +483,39 @@ export function normalizeGrants(
           ],
         };
       }
-      usedPlaceholders.add(placeholder);
+      for (const [prevSecret, prevSecretGrant] of usedSecrets.entries()) {
+        if (
+          placeholder === prevSecret ||
+          prevSecret.includes(placeholder) ||
+          placeholder.includes(prevSecret)
+        ) {
+          return {
+            ok: false,
+            error: "scb_invalid_grant",
+            reasons: [
+              `placeholder in grant "${grant.grant_id}" overlaps secret material from grant "${prevSecretGrant}" (§3.2.1, §5.1)`,
+            ],
+          };
+        }
+      }
+      for (const [prevPh, prevPhGrant] of usedPlaceholders.entries()) {
+        if (
+          prevPhGrant !== grant.grant_id &&
+          (prevPh === rawBinding.secret.value ||
+            rawBinding.secret.value.includes(prevPh) ||
+            prevPh.includes(rawBinding.secret.value))
+        ) {
+          return {
+            ok: false,
+            error: "scb_invalid_grant",
+            reasons: [
+              `placeholder in grant "${prevPhGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+            ],
+          };
+        }
+      }
+      usedPlaceholders.set(placeholder, grant.grant_id);
+      usedSecrets.set(rawBinding.secret.value, grant.grant_id);
 
       if (cred.env) {
         for (const envName of cred.env) {
@@ -472,7 +535,8 @@ export function normalizeGrants(
 
       if (cred.files) {
         for (const file of cred.files) {
-          const prevGrant = usedFilePaths.get(file.path);
+          const canonicalPath = canonicalizeGuestFilePath(file.path);
+          const prevGrant = usedFilePaths.get(canonicalPath);
           if (prevGrant !== undefined) {
             return {
               ok: false,
@@ -482,7 +546,7 @@ export function normalizeGrants(
               ],
             };
           }
-          usedFilePaths.set(file.path, grant.grant_id);
+          usedFilePaths.set(canonicalPath, grant.grant_id);
         }
       }
 
@@ -515,7 +579,8 @@ export function normalizeGrants(
 
   const tombRes = validateAndNormalizeTombstones(
     tombstones,
-    usedPlaceholders,
+    new Set(usedPlaceholders.keys()),
+    usedGrantIds,
     activeHosts,
   );
   if (!tombRes.ok) {
@@ -603,10 +668,21 @@ export function checkCompositionConflicts(
     }
   }
 
-  // Track per-host modes and placeholder header slots.
+  // Track per-host modes, placeholder header slots, and effective wire matchers.
   const hostModes = new Map<string, Set<ScbGrantMode>>();
   const hostPlaceholderSlots = new Map<string, Map<string, string>>();
+  const seenWireMatchers = new Map<string, string>();
   const injectClaims: InjectSlotClaim[] = [];
+
+  const canonicalWireKey = (
+    host: string,
+    slot: HeaderSlotDescriptor,
+    placeholder: string,
+  ): string => {
+    // Only the Authorization scheme prefix is case-insensitive; the placeholder
+    // token itself is case-sensitive, so preserve placeholder casing here.
+    return `${host}::${slot.canonicalName}::${slot.canonicalWirePrefix}${placeholder}`;
+  };
 
   const recordHostMode = (host: string, mode: ScbGrantMode): void => {
     let set = hostModes.get(host);
@@ -656,6 +732,21 @@ export function checkCompositionConflicts(
             if (!slotsByName.has(slot.canonicalName)) {
               slotsByName.set(slot.canonicalName, grant.grantId);
             }
+            const wireKey = canonicalWireKey(
+              endpoint.host,
+              slot,
+              binding.placeholder,
+            );
+            const prevOwner = seenWireMatchers.get(wireKey);
+            if (prevOwner !== undefined) {
+              return {
+                ok: false,
+                reasons: [
+                  `effective wire header matcher for slot "${slot.canonicalName}" on "${endpoint.host}" collides between "${prevOwner}" and "${grant.grantId}" (prefix + placeholder overlap)`,
+                ],
+              };
+            }
+            seenWireMatchers.set(wireKey, grant.grantId);
           }
         }
       }
@@ -674,6 +765,17 @@ export function checkCompositionConflicts(
         if (!slotsByName.has(slot.canonicalName)) {
           slotsByName.set(slot.canonicalName, tombstone.grantId);
         }
+        const wireKey = canonicalWireKey(host, slot, tombstone.placeholder);
+        const prevOwner = seenWireMatchers.get(wireKey);
+        if (prevOwner !== undefined) {
+          return {
+            ok: false,
+            reasons: [
+              `effective wire header matcher for slot "${slot.canonicalName}" on "${host}" collides between "${prevOwner}" and tombstone "${tombstone.grantId}" (prefix + placeholder overlap)`,
+            ],
+          };
+        }
+        seenWireMatchers.set(wireKey, tombstone.grantId);
       }
     }
   }

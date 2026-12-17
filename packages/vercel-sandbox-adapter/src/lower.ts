@@ -17,7 +17,9 @@ import {
 import {
   checkOuterPolicyCompatibility,
   composeNetworkPolicy,
+  hasOuterPathScopedResponseRules,
   HostRuleLayers,
+  validateBasePolicyOption,
 } from "./policy-compose.ts";
 import {
   checkGrantSupportability,
@@ -327,16 +329,25 @@ export function lowerScbGrantsToNetworkPolicy(
     reasons,
   });
 
-  // 0. Validate runtime options fail-closed (never let typos bypass fail-closed).
+  // 0. Validate runtime options fail-closed (never let typos or NaN bypass fail-closed).
   if (!isValidPlaceholderStrategy(rawStrategy)) {
     return fail("scb_invalid_grant", [], [
       `unsupported placeholderStrategy "${String(rawStrategy)}"; expected "fail-closed" or "match-headers"`,
     ]);
   }
+  const basePolicyValidation = validateBasePolicyOption(options.basePolicy);
+  if (!basePolicyValidation.ok) {
+    return fail("scb_invalid_grant", [], basePolicyValidation.reasons);
+  }
   const config: LoweringConfig = { placeholderStrategy: rawStrategy };
   const widenOuterPolicy = options.widenOuterPolicy ?? false;
   const allowNonExpiring = options.allowNonExpiring ?? false;
-  const nowMs = options.nowMs ?? Date.now();
+  const nowMs = options.nowMs === undefined ? Date.now() : options.nowMs;
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) {
+    return fail("scb_invalid_grant", [], [
+      `invalid nowMs (${String(nowMs)}); expected a finite epoch millisecond timestamp`,
+    ]);
+  }
 
   if (
     options.tombstones !== undefined &&
@@ -394,7 +405,15 @@ export function lowerScbGrantsToNetworkPolicy(
   // 6. Assemble secret-free guest outputs, reconciliation metadata, and degradation diagnostics.
   const { guestEnv, guestFiles, summaries, nextExpiryMs } =
     collectGuestArtifacts(normalized.grants, nowMs);
-  const degradations = collectDegradations(normalized.grants);
+  const outerPathDenials = hasOuterPathScopedResponseRules(
+    normalized.activeHosts,
+    options.basePolicy,
+  );
+  const degradations = collectDegradations(
+    normalized.grants,
+    normalized.tombstones,
+    outerPathDenials,
+  );
 
   return {
     ok: true,

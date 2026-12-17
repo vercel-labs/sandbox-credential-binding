@@ -866,4 +866,220 @@ describe("lowering, composition, tombstones, and Probe #2 safety invariants", ()
     assert.deepEqual(forward, reversed);
     assert.equal(JSON.stringify(forward), JSON.stringify(reversed));
   });
+
+  it("fails closed on non-finite or non-number nowMs so expired grants can never revive", () => {
+    const expired = makeGrant({ expires_at: PAST_ISO });
+    for (const badNow of [Number.NaN, Number.NEGATIVE_INFINITY, Number.POSITIVE_INFINITY, "2026-12-09T00:00:00Z"]) {
+      const res = lowerScbGrantsToNetworkPolicy([expired], {
+        placeholderStrategy: "match-headers",
+        nowMs: badNow,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, "scb_invalid_grant");
+    }
+  });
+
+  it("fails closed on invalid basePolicy strings, null, and uppercase/trailing-dot outer host keys", () => {
+    const grant = makeGrant();
+    for (const badBase of [
+      "deny_all",
+      null,
+      { allow: ["API.EXAMPLE.TEST"] },
+      { allow: { "api.example.test.": [] } },
+      { allow: ["api.example.test", "api.example.test"] },
+    ]) {
+      const res = lowerScbGrantsToNetworkPolicy([grant], {
+        placeholderStrategy: "match-headers",
+        basePolicy: badBase,
+        widenOuterPolicy: false,
+        nowMs: NOW_MS,
+      });
+      assert.equal(res.ok, false);
+      assert.equal(res.error, "scb_invalid_grant");
+    }
+  });
+
+  it("rejects empty narrower outer basePolicy host entries that would shadow wildcard SCB grants", () => {
+    const wildcardGrant = makeGrant({
+      profile: {
+        ...makeGrant().profile,
+        endpoints: [
+          {
+            host: "*.example.test",
+            port: 443,
+            rules: [{ action: "allow", methods: ["GET"], paths: ["/v1/**"] }],
+          },
+        ],
+      },
+    });
+    const res = lowerScbGrantsToNetworkPolicy([wildcardGrant], {
+      placeholderStrategy: "match-headers",
+      basePolicy: { allow: ["api.example.test", "*.example.test"] },
+      widenOuterPolicy: false,
+      nowMs: NOW_MS,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_grant_conflict");
+  });
+
+  it("rejects prefix + placeholder effective wire-value collisions across active grants and tombstones", () => {
+    const active = makeGrant({
+      grant_id: "gr-a",
+      profile: {
+        ...makeGrant().profile,
+        credentials: [
+          {
+            id: "token",
+            env: ["TOK_A"],
+            placements: [{ kind: "header", name: "X-API-Key", prefix: "Tok_" }],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "SECRET_A" },
+        },
+      },
+    });
+    const expired = makeGrant({
+      grant_id: "gr-b",
+      expires_at: PAST_ISO,
+      profile: {
+        ...makeGrant().profile,
+        credentials: [
+          {
+            id: "token",
+            env: ["TOK_B"],
+            placeholder_prefix: "Tok_scb_ph_v1_",
+            placements: [{ kind: "header", name: "X-API-Key", prefix: "" }],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "Tok_scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "SECRET_B" },
+        },
+      },
+    });
+    const res = lowerScbGrantsToNetworkPolicy([active, expired], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_grant_conflict");
+
+    // Same wire-value collision against a secret-free tombstone.
+    const tombRes = lowerScbGrantsToNetworkPolicy([active], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+      tombstones: [
+        {
+          grantId: "gr-revoked",
+          hosts: ["api.example.test"],
+          placeholder: "Tok_scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          placements: [{ kind: "header", name: "X-API-Key", prefix: "" }],
+          reason: "revoked",
+        },
+      ],
+    });
+    assert.equal(tombRes.ok, false);
+    assert.equal(tombRes.error, "scb_grant_conflict");
+  });
+
+  it("handles Object.prototype host names safely and orders inherited wildcard response rules by specificity", () => {
+    const ctorGrant = makeGrant({
+      profile: {
+        ...makeGrant().profile,
+        endpoints: [{ host: "constructor", port: 443 }],
+      },
+    });
+    const ctorRes = lowerScbGrantsToNetworkPolicy([ctorGrant], {
+      placeholderStrategy: "match-headers",
+      basePolicy: { allow: ["*"] },
+      nowMs: NOW_MS,
+    });
+    assert.equal(ctorRes.ok, true);
+    assert.ok(Array.isArray(ctorRes.networkPolicy.allow.constructor));
+
+    const specificityGrant = makeGrant({
+      profile: {
+        ...makeGrant().profile,
+        endpoints: [{ host: "api.sub.example.test", port: 443 }],
+      },
+    });
+    const specRes = lowerScbGrantsToNetworkPolicy([specificityGrant], {
+      placeholderStrategy: "match-headers",
+      basePolicy: {
+        allow: {
+          "*": [{ match: { path: { exact: "/broad" } }, response: { statusCode: 403, body: "broad" } }],
+          "*.sub.example.test": [
+            { match: { path: { exact: "/narrow" } }, response: { statusCode: 403, body: "narrow" } },
+          ],
+        },
+      },
+      nowMs: NOW_MS,
+    });
+    assert.equal(specRes.ok, true);
+    const rules = specRes.networkPolicy.allow["api.sub.example.test"];
+    assert.equal(rules[0].response.body, "narrow");
+    assert.equal(rules[1].response.body, "broad");
+  });
+
+  it("reports high degradations for tombstone-only runs, outer path-scoped denials, and rejects active/tombstone grantId collisions", () => {
+    const tombOnly = lowerScbGrantsToNetworkPolicy([], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+      tombstones: [
+        {
+          grantId: "gr-old",
+          hosts: ["api.example.test"],
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          placements: [{ kind: "authorization", scheme: "bearer" }],
+          reason: "revoked",
+        },
+      ],
+    });
+    assert.equal(tombOnly.ok, true);
+    assert.ok(tombOnly.degradations.some((d) => d.conformanceId === "SCB-09" && d.severity === "high"));
+
+    // Unguarded inject grant behind an outer path-scoped response denial emits SCB-16.
+    const unguardedInject = makeGrant({
+      mode: "inject",
+      bindings: { token: { secret: { kind: "inline", value: "sec" } } },
+    });
+    const outerPathRes = lowerScbGrantsToNetworkPolicy([unguardedInject], {
+      basePolicy: {
+        allow: {
+          "api.example.test": [
+            {
+              match: { path: { startsWith: "/v1/admin" } },
+              response: { statusCode: 403, body: "denied" },
+            },
+          ],
+        },
+      },
+      nowMs: NOW_MS,
+    });
+    assert.equal(outerPathRes.ok, true);
+    assert.ok(outerPathRes.degradations.some((d) => d.conformanceId === "SCB-16" && d.severity === "high"));
+
+    // Duplicate grantId between active grant and tombstone fails closed.
+    const dupIdRes = lowerScbGrantsToNetworkPolicy([makeGrant({ grant_id: "gr-same" })], {
+      placeholderStrategy: "match-headers",
+      nowMs: NOW_MS,
+      tombstones: [
+        {
+          grantId: "gr-same",
+          hosts: ["api.example.test"],
+          placeholder: "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+          placements: [{ kind: "authorization", scheme: "bearer" }],
+          reason: "revoked",
+        },
+      ],
+    });
+    assert.equal(dupIdRes.ok, false);
+    assert.equal(dupIdRes.error, "scb_grant_conflict");
+  });
 });

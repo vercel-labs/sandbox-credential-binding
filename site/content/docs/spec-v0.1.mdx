@@ -769,14 +769,18 @@ Request`.
    stripping at most one trailing `.`, and defaulting `req_port` to `443` for
    HTTPS or `80` for plaintext HTTP. Reject malformed hostnames, IP literals
    not permitted by `host-pattern`, or invalid ports with `400 Bad Request`.
-3. **Transport & `CONNECT` port binding:** Let `conn_port` be the actual TCP
-   destination port of `conn` (and, for explicit HTTP `CONNECT` proxies, let
-   `(connect_host, connect_port)` be the normalized `CONNECT` tunnel authority).
-   - If `req_port != conn_port`, immediately reject with `403 Forbidden` (or
-     `421 Misdirected Request`) with code `scb_authority_mismatch`. Do NOT
-     evaluate grants, dial `req_port`, or substitute secrets.
-   - For explicit HTTP `CONNECT` proxies, if `connect_host != req_host` or
-     `connect_port != req_port`, immediately reject with `scb_authority_mismatch`.
+3. **Transport & `CONNECT` port binding:** Determine the intended upstream
+   destination port `target_port` of `conn`:
+   - For transparent/intercepted TCP connections, `target_port` is the original
+     TCP destination port (not a local proxy listener port).
+   - For explicit HTTP `CONNECT` proxies, let `(connect_host, connect_port)` be
+     the normalized `CONNECT` tunnel authority and `target_port = connect_port`.
+     If `connect_host != req_host` or `connect_port != req_port`, immediately
+     reject with `403 Forbidden` (or `421 Misdirected Request`) with code
+     `scb_authority_mismatch`.
+   - For all connections, if `req_port != target_port`, immediately reject with
+     `scb_authority_mismatch`. Do NOT evaluate grants, dial `req_port`, or
+     substitute secrets.
 4. If `conn` is a TLS connection:
    - Normalize the TLS ClientHello SNI hostname `sni_host` (ASCII lowercase,
      strip at most one trailing `.`).
@@ -784,7 +788,7 @@ Request`.
      with `403 Forbidden` (or `421 Misdirected Request`; the `v0.1` conformance
      fixture asserts `403`) with code `scb_authority_mismatch`. Do NOT evaluate grants or substitute secrets.
 5. Return `(scheme, req_host, req_port)`. When forwarding in §6.5 Step 5, the
-   proxy MUST dial the verified `(req_host, conn_port)` and normalize any
+   proxy MUST dial the verified `(req_host, target_port)` and normalize any
    trailing `.` out of outbound `Host` / `:authority` consistently with `req_host`.
 
 #### Host Pattern Matching
@@ -833,13 +837,14 @@ raw request-target path component `raw_path`:
 
 > **Note (Forwarding `canonical_path` on rule-evaluated requests):** When a
 > request undergoes §6.3 canonicalization (`scb.l7_rules` or
-> `scb.path_template`), proxies MUST forward `canonical_path` (preserving the
-> original query string verbatim unless modified by `scb.query`) rather than
-> forwarding an uncanonicalized `raw_path` upstream. Forwarding `raw_path`
-> after authorizing `canonical_path` re-introduces proxy-upstream path
-> differentials (for example `/v1//public/../admin` or mixed-encoding
-> traversal). For `scb.aws_sigv4`, the proxy MUST recompute the SigV4 signature
-> over the exact forwarded URI path.
+> `scb.path_template`), proxies MUST base the forwarded outbound request path
+> on `canonical_path` (with any scheduled `path_template` substitution applied
+> per §4.3.6, and preserving the original query string verbatim unless modified
+> by `scb.query`) rather than forwarding an uncanonicalized `raw_path` upstream.
+> Forwarding `raw_path` after authorizing `canonical_path` re-introduces
+> proxy-upstream path differentials (for example `/v1//public/../admin` or
+> mixed-encoding traversal). For `scb.aws_sigv4`, the proxy MUST recompute the
+> SigV4 signature over the exact forwarded URI path.
 
 > **Note (Why `%2F` is rejected):** If a proxy decodes `%2F` into `/` while
 > an upstream router keeps `%2F` intact (or vice versa), an attacker can craft
@@ -991,10 +996,11 @@ If `scheme == "https"` and `scb.inject` is supported, inspect active grants in
 1. If no rejection occurred in Steps 1–4, apply all scheduled substitutions
    atomically to a mutable copy of the outbound request headers/URI (or
    recompute the SigV4 signature for `scb.aws_sigv4`).
-2. Forward the transformed request to the verified `(req_host, conn_port)`
+2. Forward the transformed request to the verified `(req_host, target_port)`
    upstream over TLS (verifying the upstream server's certificate against
-   trusted host roots), using `canonical_path` as the outbound request path
-   whenever Step 1 ran §6.3 path canonicalization.
+   trusted host roots), using `canonical_path` (with any scheduled
+   `path_template` substitution applied in Step 5.1) as the outbound request
+   path whenever Step 1 ran §6.3 path canonicalization.
 3. Tag the upstream connection / request metadata with the applied `grant_id`(s)
    so that subsequent grant revocation can retire bound keep-alive flows
    (§7.3).

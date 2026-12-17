@@ -99,7 +99,7 @@
     },
     {
       "action": "advance_clock",
-      "seconds": 301
+      "advance_sec": 301
     },
     {
       "action": "request",

@@ -1298,6 +1298,34 @@ export function validateScbGrantBatch(
         }
       }
     } else {
+      // Check inject secrets against already-seen placeholders and record them
+      // so mixed inject/placeholder batches cannot leak an inject secret inside
+      // another grant's placeholder.
+      for (const cred of grant.profile.credentials) {
+        if (!Object.prototype.hasOwnProperty.call(grant.bindings, cred.id)) {
+          continue;
+        }
+        const binding = grant.bindings[cred.id];
+        if (binding && binding.secret.kind === "inline") {
+          for (const [prevPlaceholder, prevPlaceholderGrant] of seenPlaceholders.entries()) {
+            if (
+              prevPlaceholderGrant !== grant.grant_id &&
+              (prevPlaceholder === binding.secret.value ||
+                binding.secret.value.includes(prevPlaceholder) ||
+                prevPlaceholder.includes(binding.secret.value))
+            ) {
+              return {
+                ok: false,
+                error: "scb_invalid_grant",
+                reasons: [
+                  `placeholder in grant "${prevPlaceholderGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+                ],
+              };
+            }
+          }
+          seenSecrets.set(binding.secret.value, grant.grant_id);
+        }
+      }
       // §6.1 Step 5: reject overlapping inject grants targeting the same (host, port, slot)
       // unless disjoint HTTP methods make them mutually exclusive.
       for (const endpoint of grant.profile.endpoints) {

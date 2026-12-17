@@ -443,6 +443,28 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
     assert.equal(batchRes.ok, false);
     assert.equal(batchRes.error, "scb_invalid_grant");
     assert.equal(JSON.stringify(batchRes).includes("REAL_SECRET_CROSS_GRANT"), false);
+
+    // Mixed inject/placeholder batch in both orders must also reject secret overlap.
+    const gInject = {
+      ...structuredClone(wrapped),
+      grant_id: "gr-inj-sec",
+      mode: "inject",
+      bindings: {
+        tok: { secret: { kind: "inline", value: "INJECT_SECRET_CROSS_BATCH_999" } },
+      },
+    };
+    const gPhLeakingInject = {
+      ...structuredClone(wrapped),
+      grant_id: "gr-ph-leak",
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_INJECT_SECRET_CROSS_BATCH_999",
+          secret: { kind: "inline", value: "unrelated-secret" },
+        },
+      },
+    };
+    assert.equal(validateScbGrantBatch([gInject, gPhLeakingInject]).ok, false);
+    assert.equal(validateScbGrantBatch([gPhLeakingInject, gInject]).ok, false);
   });
 
   it("catches intra-grant inject collisions in validateScbGrant and guards Object.prototype lookup in batch", () => {

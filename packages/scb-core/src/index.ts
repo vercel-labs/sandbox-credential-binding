@@ -10,6 +10,7 @@ export {
 
 export {
   DEFAULT_PLACEHOLDER_PREFIX,
+  canonicalizeGuestFilePath,
   computeRequiredCapabilities,
   isHeaderBasedPlacement,
   isValidGuestFilePath,

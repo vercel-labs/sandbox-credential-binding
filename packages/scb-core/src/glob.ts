@@ -152,6 +152,13 @@ export function isValidHostPattern(host: string): boolean {
 export function hostMatchesPattern(reqHost: string, pattern: string): boolean {
   const host = reqHost.toLowerCase();
   const pat = pattern.toLowerCase();
+  if (host.length === 0 || host.startsWith(".") || host.endsWith(".")) {
+    return false;
+  }
+  const hostLabels = host.split(".");
+  if (!hostLabels.every((l) => LABEL_RE.test(l))) {
+    return false;
+  }
   if (pat === "*") {
     return true;
   }
@@ -200,6 +207,9 @@ export function hostsOverlap(a: string, b: string): boolean {
   const right = b.toLowerCase();
   if (left.length === 0 || right.length === 0) {
     return false;
+  }
+  if (left === "*" || right === "*") {
+    return true;
   }
   const leftWild = left.startsWith("*.");
   const rightWild = right.startsWith("*.");

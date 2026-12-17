@@ -36,8 +36,13 @@ describe("@scb/core glob and host-pattern utilities", () => {
 
     assert.equal(hostMatchesPattern("api.example.test", "*.example.test"), true);
     assert.equal(hostMatchesPattern("example.test", "*.example.test"), false);
+    assert.equal(hostMatchesPattern("..example.test", "*.example.test"), false);
+    assert.equal(hostMatchesPattern("a..example.test", "*.example.test"), false);
     assert.equal(hostPatternCovers("*.example.test", "api.example.test"), true);
     assert.equal(hostsOverlap("*.example.test", "api.example.test"), true);
+    assert.equal(hostsOverlap("*", "api.example.test"), true);
+    assert.equal(hostsOverlap("api.example.test", "*"), true);
+    assert.equal(hostsOverlap("*", "*.example.test"), true);
     assert.equal(hostsOverlap("a.example.test", "b.example.test"), false);
   });
 });

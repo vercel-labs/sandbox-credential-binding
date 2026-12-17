@@ -1152,6 +1152,202 @@
         "schema_valid": true,
         "error": "scb_grant_conflict"
       }
+    },
+    {
+      "id": "ADM-34",
+      "name": "rejects duplicate placement definitions within a single credential (§4.2.2)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-dup-placement",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "dup-placement.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [
+                  { "kind": "authorization", "scheme": "bearer" },
+                  { "kind": "authorization", "scheme": "Bearer" }
+                ]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-35",
+      "name": "rejects CRLF / scope injection in aws_sigv4 service and bound secrets (§4.3.7, §6.1)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-aws-crlf",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "aws.crlf",
+            "credentials": [
+              {
+                "id": "akid",
+                "placements": [
+                  { "kind": "aws_sigv4", "service": "s3\r\nX-Evil: 1", "region": "us-east-1" }
+                ]
+              }
+            ],
+            "endpoints": [{ "host": "s3.amazonaws.com", "port": 443 }]
+          },
+          "bindings": {
+            "akid": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "AKIA_SECRET_CRLF\r\nHost: evil.test" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": false,
+        "error": "scb_invalid_grant",
+        "forbidden_in_diagnostics": ["AKIA_SECRET_CRLF"]
+      }
+    },
+    {
+      "id": "ADM-36",
+      "name": "rejects placeholder wrapping or containing real secret material (§3.2.1, §5.1)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-ph-wraps-secret",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "wrap.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_sk_live_REAL_SECRET_123456",
+              "secret": { "kind": "inline", "value": "sk_live_REAL_SECRET_123456" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant",
+        "forbidden_in_diagnostics": ["sk_live_REAL_SECRET_123456"]
+      }
+    },
+    {
+      "id": "ADM-37",
+      "name": "batch rejects canonicalized guest file path collision across grants (/root/.npmrc vs /root///.npmrc)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-file-a",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "file-a.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/root/.npmrc", "content": "token={{placeholder}}\n" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "a.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_file_a" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-file-b",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "file-b.api",
+            "credentials": [
+              {
+                "id": "token",
+                "files": [{ "path": "/root///.npmrc", "content": "token={{placeholder}}\n" }],
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "b.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_file_b" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_grant_conflict"
+      }
+    },
+    {
+      "id": "ADM-38",
+      "name": "rejects mode inject with authorization_basic_password placement (§4.3.2, §6.1 Step 5)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-inject-basic",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "basic-inject.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization_basic_password" }]
+              }
+            ],
+            "endpoints": [{ "host": "git.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_basic" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
     }
   ]
 }

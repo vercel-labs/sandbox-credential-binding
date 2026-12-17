@@ -184,9 +184,9 @@ function validateAgainstSchema(value, schema, rootSchema) {
 describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () => {
   const admissionCorpus = JSON.parse(fs.readFileSync(ADMISSION_CASES_PATH, "utf8"));
 
-  it("loads admission conformance corpus with 33 ADM cases", () => {
+  it("loads admission conformance corpus with 38 ADM cases", () => {
     assert.equal(admissionCorpus.spec_version, "0.1");
-    assert.equal(admissionCorpus.cases.length, 33);
+    assert.equal(admissionCorpus.cases.length, 38);
   });
 
   for (const testCase of admissionCorpus.cases) {

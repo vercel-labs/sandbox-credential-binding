@@ -27,7 +27,10 @@ const HTTP_METHOD_RE = /^[A-Z0-9_-]+$/;
 const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const HEADER_VALUE_UNSAFE_RE = /[^\x20-\x7e]/;
 const CONTROL_BYTE_RE = /[\x00-\x1f\x7f]/;
-const QUERY_PARAM_UNSAFE_RE = /[&=?#\s\x00-\x1f\x7f]/;
+const QUERY_PARAM_UNSAFE_RE = /[&=?#%\s\x00-\x1f\x7f]|[^\x21-\x7e]/;
+const QUERY_PARAM_MAX_LENGTH = 128;
+const AWS_SERVICE_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const AWS_REGION_RE = /^(?:\*|[a-z0-9][a-z0-9-]{0,63})$/;
 const RFC3339_RE =
   /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/;
 
@@ -218,8 +221,24 @@ export function isValidGuestFilePath(filePath: string): boolean {
   if (CONTROL_BYTE_RE.test(filePath) || filePath.includes("\\")) {
     return false;
   }
+  if (filePath.endsWith("/")) {
+    return false;
+  }
   const segments = filePath.split("/");
-  return !segments.some((seg) => seg === "..");
+  if (segments.some((seg) => seg === ".." || seg === ".")) {
+    return false;
+  }
+  return canonicalizeGuestFilePath(filePath).length > 0;
+}
+
+/**
+ * Normalizes a validated guest file path for collision detection (collapsing
+ * redundant `/` separators so `/root/.npmrc` and `/root///.npmrc` collide).
+ */
+export function canonicalizeGuestFilePath(filePath: string): string {
+  const isAbsolute = filePath.startsWith("/");
+  const parts = filePath.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  return isAbsolute ? `/${parts.join("/")}` : parts.join("/");
 }
 
 function canonicalPlacementKey(placement: ScbPlacement): string {
@@ -366,10 +385,11 @@ function validatePlacement(
       if (
         typeof raw.param !== "string" ||
         raw.param.length === 0 ||
+        raw.param.length > QUERY_PARAM_MAX_LENGTH ||
         QUERY_PARAM_UNSAFE_RE.test(raw.param)
       ) {
         reasons.push(
-          `${path}.param: must be a non-empty query parameter name without delimiters or control bytes`,
+          `${path}.param: must be a non-empty printable ASCII query parameter name (1..128 chars) without delimiters, "%", or control bytes`,
         );
         return null;
       }
@@ -388,6 +408,20 @@ function validatePlacement(
         );
         return null;
       }
+      const rawSegments = raw.pattern.slice(1).split("/");
+      const tokenSegment = rawSegments.find((seg) => seg.includes(token));
+      if (tokenSegment && tokenSegment.includes("*")) {
+        reasons.push(
+          `${path}.pattern: "{credential}" segment must not contain "*" wildcards`,
+        );
+        return null;
+      }
+      if (rawSegments.some((seg) => seg === "." || seg === "..")) {
+        reasons.push(
+          `${path}.pattern: must not contain "." or ".." path segments`,
+        );
+        return null;
+      }
       const substituted = raw.pattern.replace(token, "credential");
       if (!isValidPathGlob(substituted)) {
         reasons.push(`${path}.pattern: invalid path-glob syntax`);
@@ -396,12 +430,16 @@ function validatePlacement(
       return raw as ScbPlacement;
     }
     case "aws_sigv4": {
-      if (typeof raw.service !== "string" || raw.service.length === 0) {
-        reasons.push(`${path}.service: must be a non-empty string`);
+      if (typeof raw.service !== "string" || !AWS_SERVICE_RE.test(raw.service)) {
+        reasons.push(
+          `${path}.service: must be a valid lowercase AWS service identifier`,
+        );
         return null;
       }
-      if (typeof raw.region !== "string" || raw.region.length === 0) {
-        reasons.push(`${path}.region: must be a non-empty string`);
+      if (typeof raw.region !== "string" || !AWS_REGION_RE.test(raw.region)) {
+        reasons.push(
+          `${path}.region: must be a valid lowercase AWS region identifier or "*"`,
+        );
         return null;
       }
       return raw as ScbPlacement;
@@ -744,7 +782,11 @@ function validateBindings(
     }
     checkUnknownKeys(binding, BINDING_KEYS, bPath, reasons);
 
-    const expectedPrefix = cred.placeholder_prefix ?? DEFAULT_PLACEHOLDER_PREFIX;
+    const expectedPrefix =
+      typeof cred.placeholder_prefix === "string" &&
+      PLACEHOLDER_PREFIX_RE.test(cred.placeholder_prefix)
+        ? cred.placeholder_prefix
+        : DEFAULT_PLACEHOLDER_PREFIX;
     if (mode === "inject") {
       if (binding.placeholder !== undefined) {
         reasons.push(
@@ -798,7 +840,8 @@ function validateBindings(
       mode === "placeholder" &&
       typeof binding.placeholder === "string" &&
       (binding.placeholder === secret.value ||
-        secret.value.includes(binding.placeholder))
+        secret.value.includes(binding.placeholder) ||
+        binding.placeholder.includes(secret.value))
     ) {
       reasons.push(
         `${bPath}.placeholder: must be distinct from secret material (§3.2.1, §5.1)`,
@@ -809,7 +852,10 @@ function validateBindings(
       ? cred.placements.filter((p): p is ScbPlacement => isPlainObject(p))
       : [];
     const hasRawHeaderPlacement = placements.some(
-      (p) => p.kind === "authorization" || p.kind === "header",
+      (p) =>
+        p.kind === "authorization" ||
+        p.kind === "header" ||
+        p.kind === "aws_sigv4",
     );
     const hasBasicPlacement = placements.some(
       (p) =>
@@ -839,6 +885,45 @@ function validateBindings(
     }
   }
 
+  // Cross-credential secret/placeholder distinctness within the same grant.
+  if (mode === "placeholder") {
+    const boundEntries: Array<{
+      credId: string;
+      placeholder: string | undefined;
+      secretValue: string | undefined;
+    }> = [];
+    for (const credId of Object.keys(rawBindings)) {
+      const b = rawBindings[credId];
+      if (!isPlainObject(b)) continue;
+      const placeholder =
+        typeof b.placeholder === "string" ? b.placeholder : undefined;
+      const secretValue =
+        isPlainObject(b.secret) &&
+        b.secret.kind === "inline" &&
+        typeof b.secret.value === "string" &&
+        b.secret.value.length > 0
+          ? b.secret.value
+          : undefined;
+      boundEntries.push({ credId, placeholder, secretValue });
+    }
+    for (const a of boundEntries) {
+      if (!a.placeholder) continue;
+      for (const b of boundEntries) {
+        if (a.credId === b.credId || !b.secretValue) continue;
+        if (
+          a.placeholder === b.secretValue ||
+          b.secretValue.includes(a.placeholder) ||
+          a.placeholder.includes(b.secretValue)
+        ) {
+          reasons.push(
+            `grant.bindings.${a.credId}.placeholder: must be distinct from secret material (§3.2.1, §5.1)`,
+          );
+          break;
+        }
+      }
+    }
+  }
+
   for (const [credId, cred] of credMap.entries()) {
     const isRequired = cred.required !== false;
     if (isRequired && !Object.prototype.hasOwnProperty.call(rawBindings, credId)) {
@@ -853,7 +938,46 @@ function findIntraGrantCollision(
   grant: ScbGrant,
   mode: ScbGrantMode,
 ): string | null {
-  if (mode !== "placeholder") {
+  if (mode === "inject") {
+    const claims: BatchInjectClaim[] = [];
+    for (const endpoint of grant.profile.endpoints) {
+      const port = endpoint.port ?? 443;
+      const allowedCredIds = endpoint.credentials
+        ? new Set(endpoint.credentials)
+        : null;
+      const methods = endpointAllowMethods(endpoint.rules);
+      for (const cred of grant.profile.credentials) {
+        if (
+          !Object.prototype.hasOwnProperty.call(grant.bindings, cred.id) ||
+          (allowedCredIds !== null && !allowedCredIds.has(cred.id))
+        ) {
+          continue;
+        }
+        for (const placement of cred.placements) {
+          const slot = injectPlacementSlotKey(placement);
+          if (!slot) continue;
+          for (const existing of claims) {
+            if (existing.credId === cred.id) continue;
+            if (
+              existing.port === port &&
+              existing.slot === slot &&
+              hostsOverlap(existing.host, endpoint.host) &&
+              methodSetsOverlap(existing.methods, methods)
+            ) {
+              return `grant "${grant.grant_id}": overlapping inject binding for slot "${slot}" between credentials "${existing.credId}" and "${cred.id}" on "${endpoint.host}:${port}" (§6.1 Step 5, SCB-17)`;
+            }
+          }
+          claims.push({
+            grantId: grant.grant_id,
+            credId: cred.id,
+            host: endpoint.host,
+            port,
+            slot,
+            methods,
+          });
+        }
+      }
+    }
     return null;
   }
   const seenEnv = new Set<string>();
@@ -872,10 +996,11 @@ function findIntraGrantCollision(
     }
     if (cred.files) {
       for (const file of cred.files) {
-        if (seenFilePaths.has(file.path)) {
+        const canonicalPath = canonicalizeGuestFilePath(file.path);
+        if (seenFilePaths.has(canonicalPath)) {
           return `grant "${grant.grant_id}": colliding file template path "${file.path}" across credentials`;
         }
-        seenFilePaths.add(file.path);
+        seenFilePaths.add(canonicalPath);
       }
     }
   }
@@ -1054,6 +1179,7 @@ export function validateScbGrantBatch(
   const capabilities = new Set<ScbCapability>();
   const seenGrantIds = new Set<string>();
   const seenPlaceholders = new Map<string, string>();
+  const seenSecrets = new Map<string, string>();
   const seenEnv = new Map<string, string>();
   const seenFilePaths = new Map<string, string>();
   const injectClaims: BatchInjectClaim[] = [];
@@ -1085,6 +1211,9 @@ export function validateScbGrantBatch(
     const mode: ScbGrantMode = grant.mode ?? "placeholder";
     if (mode === "placeholder") {
       for (const cred of grant.profile.credentials) {
+        if (!Object.prototype.hasOwnProperty.call(grant.bindings, cred.id)) {
+          continue;
+        }
         const binding = grant.bindings[cred.id];
         if (!binding) {
           continue;
@@ -1100,7 +1229,41 @@ export function validateScbGrantBatch(
               ],
             };
           }
+          for (const [prevSecret, prevSecretGrant] of seenSecrets.entries()) {
+            if (
+              binding.placeholder === prevSecret ||
+              prevSecret.includes(binding.placeholder) ||
+              binding.placeholder.includes(prevSecret)
+            ) {
+              return {
+                ok: false,
+                error: "scb_invalid_grant",
+                reasons: [
+                  `placeholder in grant "${grant.grant_id}" overlaps secret material from grant "${prevSecretGrant}" (§3.2.1, §5.1)`,
+                ],
+              };
+            }
+          }
           seenPlaceholders.set(binding.placeholder, grant.grant_id);
+        }
+        if (binding.secret.kind === "inline") {
+          for (const [prevPlaceholder, prevPlaceholderGrant] of seenPlaceholders.entries()) {
+            if (
+              prevPlaceholderGrant !== grant.grant_id &&
+              (prevPlaceholder === binding.secret.value ||
+                binding.secret.value.includes(prevPlaceholder) ||
+                prevPlaceholder.includes(binding.secret.value))
+            ) {
+              return {
+                ok: false,
+                error: "scb_invalid_grant",
+                reasons: [
+                  `placeholder in grant "${prevPlaceholderGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+                ],
+              };
+            }
+          }
+          seenSecrets.set(binding.secret.value, grant.grant_id);
         }
         if (cred.env) {
           for (const envName of cred.env) {
@@ -1119,7 +1282,8 @@ export function validateScbGrantBatch(
         }
         if (cred.files) {
           for (const file of cred.files) {
-            const prevGrant = seenFilePaths.get(file.path);
+            const canonicalPath = canonicalizeGuestFilePath(file.path);
+            const prevGrant = seenFilePaths.get(canonicalPath);
             if (prevGrant !== undefined) {
               return {
                 ok: false,
@@ -1129,11 +1293,39 @@ export function validateScbGrantBatch(
                 ],
               };
             }
-            seenFilePaths.set(file.path, grant.grant_id);
+            seenFilePaths.set(canonicalPath, grant.grant_id);
           }
         }
       }
     } else {
+      // Check inject secrets against already-seen placeholders and record them
+      // so mixed inject/placeholder batches cannot leak an inject secret inside
+      // another grant's placeholder.
+      for (const cred of grant.profile.credentials) {
+        if (!Object.prototype.hasOwnProperty.call(grant.bindings, cred.id)) {
+          continue;
+        }
+        const binding = grant.bindings[cred.id];
+        if (binding && binding.secret.kind === "inline") {
+          for (const [prevPlaceholder, prevPlaceholderGrant] of seenPlaceholders.entries()) {
+            if (
+              prevPlaceholderGrant !== grant.grant_id &&
+              (prevPlaceholder === binding.secret.value ||
+                binding.secret.value.includes(prevPlaceholder) ||
+                prevPlaceholder.includes(binding.secret.value))
+            ) {
+              return {
+                ok: false,
+                error: "scb_invalid_grant",
+                reasons: [
+                  `placeholder in grant "${prevPlaceholderGrant}" overlaps secret material from grant "${grant.grant_id}" (§3.2.1, §5.1)`,
+                ],
+              };
+            }
+          }
+          seenSecrets.set(binding.secret.value, grant.grant_id);
+        }
+      }
       // §6.1 Step 5: reject overlapping inject grants targeting the same (host, port, slot)
       // unless disjoint HTTP methods make them mutually exclusive.
       for (const endpoint of grant.profile.endpoints) {

@@ -6,8 +6,11 @@ import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_PLACEHOLDER_PREFIX,
+  canonicalizeGuestFilePath,
+  isValidGuestFilePath,
   isValidRfc3339Timestamp,
   mintScbPlaceholder,
+  validateScbGrant,
   validateScbGrantBatch,
 } from "../src/index.ts";
 
@@ -308,5 +311,284 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
     const custom = mintScbPlaceholder("ghp_scb_");
     assert.ok(custom.startsWith("ghp_scb_"));
     assert.throws(() => mintScbPlaceholder("bad prefix!"));
+  });
+
+  it("rejects CRLF/scope injection in aws_sigv4 service, region, and bound secrets", () => {
+    const baseAws = {
+      spec_version: "0.1",
+      grant_id: "gr-aws",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "aws-s3",
+        credentials: [
+          {
+            id: "akid",
+            placements: [{ kind: "aws_sigv4", service: "s3\r\nX-Evil: 1", region: "us-east-1" }],
+          },
+        ],
+        endpoints: [{ host: "s3.amazonaws.com", port: 443 }],
+      },
+      bindings: {
+        akid: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "AKIA1234\r\nHost: evil.com" },
+        },
+      },
+    };
+    const res = validateScbGrant(baseAws);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_invalid_grant");
+    assert.equal(JSON.stringify(res).includes("AKIA1234"), false);
+
+    // Valid aws_sigv4 with wildcard region still passes.
+    baseAws.profile.credentials[0].placements[0] = {
+      kind: "aws_sigv4",
+      service: "s3",
+      region: "*",
+    };
+    baseAws.bindings.akid.secret.value = "AKIAIOSFODNN7EXAMPLE";
+    assert.equal(validateScbGrant(baseAws).ok, true);
+  });
+
+  it("canonicalizes guest file paths for collision checks and rejects dot/directory paths", () => {
+    assert.equal(isValidGuestFilePath("/root/.npmrc"), true);
+    assert.equal(isValidGuestFilePath("/root/./.npmrc"), false);
+    assert.equal(isValidGuestFilePath("."), false);
+    assert.equal(isValidGuestFilePath("/"), false);
+    assert.equal(isValidGuestFilePath("/root/"), false);
+    assert.equal(canonicalizeGuestFilePath("/root///.npmrc"), "/root/.npmrc");
+
+    const colliding = {
+      spec_version: "0.1",
+      grant_id: "gr-files",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "files-prof",
+        credentials: [
+          {
+            id: "c1",
+            files: [{ path: "/root/.npmrc", content: "{{placeholder}}" }],
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+          {
+            id: "c2",
+            files: [{ path: "/root///.npmrc", content: "{{placeholder}}" }],
+            placements: [{ kind: "header", name: "X-API-Key" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        c1: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "sec-1" },
+        },
+        c2: {
+          placeholder: "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+          secret: { kind: "inline", value: "sec-2" },
+        },
+      },
+    };
+    const res = validateScbGrant(colliding);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_grant_conflict");
+  });
+
+  it("rejects placeholders containing real secrets (same-credential, cross-credential, and cross-grant)", () => {
+    const wrapped = {
+      spec_version: "0.1",
+      grant_id: "gr-wrap",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "wrap",
+        credentials: [{ id: "tok", placements: [{ kind: "authorization", scheme: "bearer" }] }],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_sk_live_REAL_SECRET_123456",
+          secret: { kind: "inline", value: "sk_live_REAL_SECRET_123456" },
+        },
+      },
+    };
+    assert.equal(validateScbGrant(wrapped).ok, false);
+
+    const g1 = {
+      ...structuredClone(wrapped),
+      grant_id: "gr-1",
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "REAL_SECRET_CROSS_GRANT_1234" },
+        },
+      },
+    };
+    const g2 = {
+      ...structuredClone(wrapped),
+      grant_id: "gr-2",
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_REAL_SECRET_CROSS_GRANT_1234",
+          secret: { kind: "inline", value: "other-secret-value" },
+        },
+      },
+    };
+    const batchRes = validateScbGrantBatch([g1, g2]);
+    assert.equal(batchRes.ok, false);
+    assert.equal(batchRes.error, "scb_invalid_grant");
+    assert.equal(JSON.stringify(batchRes).includes("REAL_SECRET_CROSS_GRANT"), false);
+
+    // Mixed inject/placeholder batch in both orders must also reject secret overlap.
+    const gInject = {
+      ...structuredClone(wrapped),
+      grant_id: "gr-inj-sec",
+      mode: "inject",
+      bindings: {
+        tok: { secret: { kind: "inline", value: "INJECT_SECRET_CROSS_BATCH_999" } },
+      },
+    };
+    const gPhLeakingInject = {
+      ...structuredClone(wrapped),
+      grant_id: "gr-ph-leak",
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_INJECT_SECRET_CROSS_BATCH_999",
+          secret: { kind: "inline", value: "unrelated-secret" },
+        },
+      },
+    };
+    assert.equal(validateScbGrantBatch([gInject, gPhLeakingInject]).ok, false);
+    assert.equal(validateScbGrantBatch([gPhLeakingInject, gInject]).ok, false);
+  });
+
+  it("catches intra-grant inject collisions in validateScbGrant and guards Object.prototype lookup in batch", () => {
+    const intraInject = {
+      spec_version: "0.1",
+      grant_id: "gr-intra-inject",
+      mode: "inject",
+      expires_at: "2099-01-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "intra-inject",
+        credentials: [
+          { id: "c1", placements: [{ kind: "authorization", scheme: "bearer" }] },
+          { id: "c2", placements: [{ kind: "authorization", scheme: "token" }] },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        c1: { secret: { kind: "inline", value: "sec-1" } },
+        c2: { secret: { kind: "inline", value: "sec-2" } },
+      },
+    };
+    const singleRes = validateScbGrant(intraInject);
+    assert.equal(singleRes.ok, false);
+    assert.equal(singleRes.error, "scb_grant_conflict");
+
+    const optionalProto = {
+      spec_version: "0.1",
+      grant_id: "gr-proto",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "proto-prof",
+        credentials: [
+          { id: "tok", env: ["SHARED"], placements: [{ kind: "authorization", scheme: "bearer" }] },
+          {
+            id: "toString",
+            required: false,
+            env: ["SHARED"],
+            placements: [{ kind: "header", name: "X-API-Key" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "sec-1" },
+        },
+      },
+    };
+    assert.equal(validateScbGrantBatch([optionalProto]).ok, true);
+  });
+
+  it("handles null-prototype placeholder_prefix without throwing and enforces query/path_template bounds", () => {
+    const nullProto = {
+      spec_version: "0.1",
+      grant_id: "gr-nullproto",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "p",
+        credentials: [
+          {
+            id: "tok",
+            placeholder_prefix: Object.create(null),
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "sec" },
+        },
+      },
+    };
+    const res = validateScbGrant(nullProto);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_invalid_grant");
+
+    const badQuery = {
+      ...structuredClone(nullProto),
+      profile: {
+        ...structuredClone(nullProto.profile),
+        credentials: [
+          { id: "tok", placements: [{ kind: "query", param: "a".repeat(129) }] },
+        ],
+      },
+    };
+    assert.equal(validateScbGrant(badQuery).ok, false);
+
+    const encodedQuery = {
+      ...structuredClone(badQuery),
+      profile: {
+        ...structuredClone(badQuery.profile),
+        credentials: [{ id: "tok", placements: [{ kind: "query", param: "k%26x" }] }],
+      },
+    };
+    assert.equal(validateScbGrant(encodedQuery).ok, false);
+
+    const badPathTemplate = {
+      ...structuredClone(badQuery),
+      profile: {
+        ...structuredClone(badQuery.profile),
+        credentials: [
+          { id: "tok", placements: [{ kind: "path_template", pattern: "/a/*{credential}*/b" }] },
+        ],
+      },
+    };
+    assert.equal(validateScbGrant(badPathTemplate).ok, false);
+
+    const dotPathTemplate = {
+      ...structuredClone(badQuery),
+      profile: {
+        ...structuredClone(badQuery.profile),
+        credentials: [
+          { id: "tok", placements: [{ kind: "path_template", pattern: "/{credential}/../admin" }] },
+        ],
+      },
+    };
+    assert.equal(validateScbGrant(dotPathTemplate).ok, false);
   });
 });

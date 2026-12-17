@@ -113,6 +113,87 @@
       },
       "expect": {
         "client_status": 400,
+        "error_code": "scb_malformed_path",
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1//../admin/users",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_oooooooooooooooooooooo"
+      },
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_endpoint_denied",
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/ok/..;foo=bar/admin",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_oooooooooooooooooooooo"
+      },
+      "expect": {
+        "client_status": 400,
+        "error_code": "scb_malformed_path",
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/ok%00admin",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_oooooooooooooooooooooo"
+      },
+      "expect": {
+        "client_status": 400,
+        "error_code": "scb_malformed_path",
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/ok%3fadmin",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_oooooooooooooooooooooo"
+      },
+      "expect": {
+        "client_status": 400,
+        "error_code": "scb_malformed_path",
+        "upstream_received": false
+      }
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/ok%GGadmin",
+      "headers": {
+        "Authorization": "Bearer scb_ph_v1_oooooooooooooooooooooo"
+      },
+      "expect": {
+        "client_status": 400,
+        "error_code": "scb_malformed_path",
         "upstream_received": false
       }
     }

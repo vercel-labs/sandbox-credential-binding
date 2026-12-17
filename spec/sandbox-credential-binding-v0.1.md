@@ -477,7 +477,12 @@ required capability, and wire semantics.
 - **Wire matching (`mode: "placeholder"`):** Matches a single `Authorization`
   header whose trimmed field value has the form `<scheme> <credentials>` where
   `<scheme>` matches `placement.scheme` ASCII case-insensitively, separated by
-  one ASCII space (`0x20`), and `<credentials>` equals the placeholder.
+  one ASCII space (`0x20`), and `<credentials>` equals the placeholder. Proxies
+  MUST also check `Authorization` values using multiple spaces or horizontal tab
+  (`0x09`) between `<scheme>` and `<credentials>` during Step 2/3 extraction:
+  if `<credentials>` matches a known placeholder, reject with `403 Forbidden`
+  (`scb_placeholder_misbound`) or `400 Bad Request` rather than passing a
+  non-canonical whitespace variant through unmatched.
 - **Substitution:** Replaces `<credentials>` with the resolved secret while
   preserving the original `<scheme>` token casing sent by the client.
 - **Injection (`mode: "inject"`, `scb.inject`):** Sets `Authorization` to
@@ -492,10 +497,10 @@ required capability, and wire semantics.
 - **Wire matching (`mode: "placeholder"`):** Matches a single `Authorization`
   header whose trimmed value has the form `Basic <encoded>` (`Basic` matched
   ASCII case-insensitively, single space separator). The proxy decodes
-  `<encoded>` as standard Base64 (RFC 4648 §4; invalid Base64 MUST NOT match
-  and SHOULD be rejected if malformed on a Basic-bound endpoint), splits the
-  decoded byte string on the _first_ `:` (`0x3A`) into `(user, pass)`, and
-  verifies that `pass` equals the placeholder.
+  `<encoded>` as strict standard Base64 (RFC 4648 §4, rejecting embedded
+  whitespace, non-Base64 characters, or invalid padding on Basic-bound endpoints
+  with `400 Bad Request`), splits the decoded byte string on the _first_ `:`
+  (`0x3A`) into `(user, pass)`, and verifies that `pass` equals the placeholder.
 - **Substitution:** Preserves `user` byte-for-byte, forms `<user>:<secret>`,
   encodes it with standard padded Base64, and replaces the `Authorization`
   header value with `Basic <reencoded>`.
@@ -545,12 +550,19 @@ RFC 7617 splits Basic credentials on the first `:`, a resolved secret bound to
 { "kind": "query", "param": "key" }
 ```
 
-- **`param`** _(string, REQUIRED)_: Non-empty query parameter name.
+- **`param`** _(string, REQUIRED)_: Non-empty printable ASCII query parameter
+  name (`1..128` characters) excluding delimiters (`&`, `=`, `?`, `#`), `%`,
+  whitespace, and control bytes.
 - **Wire matching (`mode: "placeholder"`):** Parses the raw request-target
-  query string into `name=value` pairs split on `&`. If `param` appears more
-  than once, the proxy MUST reject the request (§6.5 Step 2). If `param` appears
-  once, the proxy percent-decodes its value (treating `%XX` per RFC 3986 with `+` kept literal, since placeholders contain
-  neither `+` nor space) and compares it against the placeholder.
+  query string into `name=value` pairs split on `&`. Proxies MUST reject raw
+  query strings containing `;` alongside a declared `query` parameter name if
+  any `;`-separated token's name matches `param` (preventing semicolon
+  query-delimiter smuggling), and MUST reject requests where a percent-decoded
+  parameter name equals `param` (such as `%6bey=...`) or where `param` appears
+  more than once (`400 Bad Request`, `scb_duplicate_slot`, §6.5 Step 2). If
+  `param` appears once, the proxy percent-decodes its value (treating `%XX` per
+  RFC 3986 with `+` kept literal, since placeholders contain neither `+` nor
+  space) and compares it against the placeholder.
 - **Substitution:** Replaces that parameter's value with the RFC 3986
   percent-encoded secret (encoding all bytes outside `ALPHA / DIGIT / "-" / "."
 / "_" / "~"` so `&`, `=`, `+`, `#`, and `%` in secrets cannot smuggle extra
@@ -565,13 +577,16 @@ RFC 7617 splits Basic credentials on the first `:`, a resolved secret bound to
 ```
 
 - **`pattern`** _(string, REQUIRED)_: A `path-glob` containing exactly one
-  `{credential}` token inside a single path segment.
-- **Wire matching (`mode: "placeholder"`):** Matches the request's canonical
-  path against `pattern`, extracts the substring occupying `{credential}`, and
-  verifies that it equals the placeholder.
-- **Substitution:** Replaces the placeholder substring in the request target's
-  path with the RFC 3986 path-segment percent-encoded secret. Proxies MUST
-  redact the resolved path in all logs and traces (§8.2).
+  `{credential}` token inside a single path segment, with no `*` wildcards in
+  that segment and no `.` or `..` segments anywhere in `pattern`.
+- **Wire matching (`mode: "placeholder"`):** Matches the request's
+  `canonical_path` (§6.3) against `pattern`, extracts the substring occupying
+  `{credential}`, and verifies that it equals the placeholder.
+- **Substitution:** Constructs the outbound request-target path from
+  `canonical_path` (never by substring replacement on an uncanonicalized raw
+  path) by replacing the single matched `{credential}` span with the RFC 3986
+  path-segment percent-encoded secret. Proxies MUST redact the resolved path in
+  all logs and traces (§8.2).
 
 #### 4.3.7 `aws_sigv4`
 
@@ -579,22 +594,31 @@ RFC 7617 splits Basic credentials on the first `:`, a resolved secret bound to
 { "kind": "aws_sigv4", "service": "s3", "region": "us-east-1" }
 ```
 
-- **`service`** _(string, REQUIRED)_: AWS signing service identifier (for
-  example `"s3"`, `"bedrock"`, `"ecr"`).
-- **`region`** _(string, REQUIRED)_: AWS region identifier or `"*"` to accept
-  the region declared in the client's SigV4 credential scope.
+- **`service`** _(string, REQUIRED)_: Lowercase ASCII AWS signing service
+  identifier matching `^[a-z0-9][a-z0-9-]{0,63}$` (for example `"s3"`,
+  `"bedrock"`, `"ecr"`).
+- **`region`** _(string, REQUIRED)_: Lowercase ASCII AWS region identifier
+  matching `^[a-z0-9][a-z0-9-]{0,63}$`, or `"*"` to accept the lowercase ASCII
+  region declared in the client's SigV4 credential scope (which MUST still
+  match `^[a-z0-9][a-z0-9-]{0,63}$`).
 - **Profile binding convention:** A profile using `aws_sigv4` binds two
   credentials—`access_key_id` (`env: ["AWS_ACCESS_KEY_ID"]`) and
   `secret_access_key` (`env: ["AWS_SECRET_ACCESS_KEY"]`)—plus an optional
-  `session_token` (`env: ["AWS_SESSION_TOKEN"]`).
+  `session_token` (`env: ["AWS_SESSION_TOKEN"]`). All bound secrets MUST be
+  printable ASCII without CR, LF, or NUL bytes (§6.1 Step 4).
 - **Wire matching & substitution:** The proxy parses `Authorization:
 AWS4-HMAC-SHA256 Credential=<akid>/<date>/<region>/<service>/aws4_request,
-SignedHeaders=..., Signature=...`, verifies that `<akid>` equals the grant's
-  `access_key_id` placeholder (and that `<service>` and `<region>` match the
-  placement), buffers or hashes the payload as required by the SigV4 canonical
-  request (honoring `x-amz-content-sha256` set to `UNSIGNED-PAYLOAD` where permitted),
-  injects the real `X-Amz-Security-Token` if `session_token` is bound, and
-  recomputes the full SigV4 `Authorization` header using the real AWS
+SignedHeaders=..., Signature=...`, rejects duplicate `X-Amz-Date`,
+  `X-Amz-Security-Token`, or `X-Amz-Content-Sha256` headers with `400 Bad
+Request` (`scb_duplicate_slot`), rejects presigned query-string requests
+  carrying a known `access_key_id` placeholder in `X-Amz-Credential` with `403
+Forbidden` (`scb_placeholder_misbound`), verifies that `<akid>` equals the
+  grant's `access_key_id` placeholder (and that `<service>` and `<region>`
+  match the placement), strips any guest-supplied `X-Amz-Security-Token` when
+  `session_token` is not bound (or replaces it with the real token when bound),
+  buffers or hashes the payload as required by the SigV4 canonical request
+  (honoring `x-amz-content-sha256` set to `UNSIGNED-PAYLOAD` where permitted),
+  and recomputes the full SigV4 `Authorization` header using the real AWS
   credentials.
 
 ### 4.4 Two-Layer Credential Grant
@@ -773,15 +797,29 @@ Bad Request`.
 Request`.
 2. Parse `(req_host, req_port)` from the authority, lowercasing `req_host`,
    stripping at most one trailing `.`, and defaulting `req_port` to `443` for
-   HTTPS or `80` for plaintext HTTP. Reject malformed hostnames or ports with
-   `400 Bad Request`.
-3. If `conn` is a TLS connection:
+   HTTPS or `80` for plaintext HTTP. Reject malformed hostnames, IP literals
+   not permitted by `host-pattern`, or invalid ports with `400 Bad Request`.
+3. **Transport & `CONNECT` port binding:** Determine the intended upstream
+   destination port `target_port` of `conn`:
+   - For transparent/intercepted TCP connections, `target_port` is the original
+     TCP destination port (not a local proxy listener port).
+   - For explicit HTTP `CONNECT` proxies, let `(connect_host, connect_port)` be
+     the normalized `CONNECT` tunnel authority and `target_port = connect_port`.
+     If `connect_host != req_host` or `connect_port != req_port`, immediately
+     reject with `403 Forbidden` (or `421 Misdirected Request`) with code
+     `scb_authority_mismatch`.
+   - For all connections, if `req_port != target_port`, immediately reject with
+     `scb_authority_mismatch`. Do NOT evaluate grants, dial `req_port`, or
+     substitute secrets.
+4. If `conn` is a TLS connection:
    - Normalize the TLS ClientHello SNI hostname `sni_host` (ASCII lowercase,
      strip at most one trailing `.`).
    - If `sni_host` is missing or `sni_host != req_host`, immediately reject
      with `403 Forbidden` (or `421 Misdirected Request`; the `v0.1` conformance
      fixture asserts `403`) with code `scb_authority_mismatch`. Do NOT evaluate grants or substitute secrets.
-4. Return `(scheme, req_host, req_port)`.
+5. Return `(scheme, req_host, req_port)`. When forwarding in §6.5 Step 5, the
+   proxy MUST dial the verified `(req_host, target_port)` and normalize any
+   trailing `.` out of outbound `Host` / `:authority` consistently with `req_host`.
 
 #### Host Pattern Matching
 
@@ -803,23 +841,40 @@ raw request-target path component `raw_path`:
 1. If `raw_path` is empty, does not begin with `/`, or contains a fragment
    delimiter `#`, reject with `400 Bad Request`.
 2. Scan `raw_path` byte-by-byte:
-   - Reject any NUL (`0x00`), control character (`0x01–0x1F`, `0x7F`), or
-     backslash (`\`, `0x5C`) with `400 Bad Request`.
+   - Reject any NUL (`0x00`), control character (`0x01–0x1F`, `0x7F`), non-ASCII
+     raw byte (`>= 0x80`), or backslash (`\`, `0x5C`) with `400 Bad Request`
+     (`scb_malformed_path`).
    - Whenever `%` is encountered, verify at least two ASCII hex digits follow;
-     otherwise reject with `400 Bad Request`.
+     otherwise reject with `400 Bad Request` (`scb_malformed_path`).
    - Decode the hex pair to byte `b`:
-     - If `b == 0x00` (`%00`), `b == 0x5C` (`%5C`), or `b == 0x2F` (`%2F`,
-       encoded forward slash), reject with `400 Bad Request`
-       (`scb_malformed_path`).
+     - If `b <= 0x1F` (NUL or control bytes `%00–%1F`), `b == 0x7F` (`%7F`),
+       `b == 0x5C` (`%5C`), `b == 0x2F` (`%2F`, encoded forward slash),
+       `b == 0x3F` (`%3F`, encoded `?`), or `b == 0x23` (`%23`, encoded `#`),
+       reject with `400 Bad Request` (`scb_malformed_path`).
      - If `b` is an RFC 3986 §2.3 unreserved character
        (`ALPHA / DIGIT / "-" / "." / "_" / "~"`), replace `%XX` with the
        literal byte `b` (notably converting `%2e`/`%2E` into `.` so encoded
        dot-segments cannot evade normalization).
      - Otherwise preserve `%XX` normalized to uppercase hex.
-3. Collapse consecutive `/` separators (`//` -> `/`).
-4. Apply RFC 3986 §5.2.4 `remove_dot_segments` to resolve all `.` and `..`
+3. Reject any path segment whose prefix before `;` is `.` or `..` (such as
+   `/v1/..;foo=bar/admin` or `/v1/.;/admin`) with `400 Bad Request`
+   (`scb_malformed_path`) to prevent semicolon path-parameter differentials
+   against servlet/Spring/Envoy routers.
+4. Collapse consecutive `/` separators (`//` -> `/`).
+5. Apply RFC 3986 §5.2.4 `remove_dot_segments` to resolve all `.` and `..`
    segments.
-5. Return the resulting `canonical_path` (which always begins with `/`).
+6. Return the resulting `canonical_path` (which always begins with `/`).
+
+> **Note (Forwarding `canonical_path` on rule-evaluated requests):** When a
+> request undergoes §6.3 canonicalization (`scb.l7_rules` or
+> `scb.path_template`), proxies MUST base the forwarded outbound request path
+> on `canonical_path` (with any scheduled `path_template` substitution applied
+> per §4.3.6, and preserving the original query string verbatim unless modified
+> by `scb.query`) rather than forwarding an uncanonicalized `raw_path` upstream.
+> Forwarding `raw_path` after authorizing `canonical_path` re-introduces
+> proxy-upstream path differentials (for example `/v1//public/../admin` or
+> mixed-encoding traversal). For `scb.aws_sigv4`, the proxy MUST recompute the
+> SigV4 signature over the exact forwarded URI path.
 
 > **Note (Why `%2F` is rejected):** If a proxy decodes `%2F` into `/` while
 > an upstream router keeps `%2F` intact (or vice versa), an attacker can craft
@@ -971,9 +1026,11 @@ If `scheme == "https"` and `scb.inject` is supported, inspect active grants in
 1. If no rejection occurred in Steps 1–4, apply all scheduled substitutions
    atomically to a mutable copy of the outbound request headers/URI (or
    recompute the SigV4 signature for `scb.aws_sigv4`).
-2. Forward the transformed request to the verified `(req_host, req_port)`
+2. Forward the transformed request to the verified `(req_host, target_port)`
    upstream over TLS (verifying the upstream server's certificate against
-   trusted host roots).
+   trusted host roots), using `canonical_path` (with any scheduled
+   `path_template` substitution applied in Step 5.1) as the outbound request
+   path whenever Step 1 ran §6.3 path canonicalization.
 3. Tag the upstream connection / request metadata with the applied `grant_id`(s)
    so that subsequent grant revocation can retire bound keep-alive flows
    (§7.3).
@@ -1008,10 +1065,22 @@ and rules**, a new `secret.value`, and/or a new `expires_at`:
 1. The proxy MUST validate the refreshed grant atomically before replacing the
    active state; if validation fails, the previous active grant MUST remain
    intact (unless already expired).
-2. Upon success, the proxy swaps the in-memory secret bytes and `expires_at`
-   atomically and SHOULD preserve active keep-alive connections and HTTP/2
-   streams so running workloads continue without dropping active requests.
-3. Because the guest-visible placeholder string is unchanged, no guest process
+2. **No silent escalation or resurrection (Normative):** On an in-place refresh
+   for an existing `grant_id`, the proxy MUST reject the refresh with
+   `scb_grant_conflict` if:
+   - `grant_id` was previously `Revoked` (revoked grants and tombstoned
+     placeholders MUST NOT be resurrected; issue a new `grant_id` and fresh
+     placeholder instead);
+   - `mode` changes (e.g., `"placeholder"` -> `"inject"`), or any bound
+     credential's `placeholder` changes;
+   - the refreshed grant widens `endpoints` (adding hosts/ports or broadening
+     host patterns) or widens `rules` compared to the active grant.
+3. Upon success, the proxy swaps the in-memory secret bytes, `endpoints`/`rules`,
+   and `expires_at` atomically. Active keep-alive connections and HTTP/2 streams
+   SHOULD be preserved for endpoints that remain authorized, and MUST be closed
+   or marked for immediate teardown for any endpoint removed during narrowing
+   (§7.3).
+4. Because the guest-visible placeholder string is unchanged, no guest process
    needs to restart or re-read environment variables.
 
 ### 7.3 Expiration and Revocation

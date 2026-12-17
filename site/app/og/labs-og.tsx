@@ -236,7 +236,12 @@ async function renderLabsOg({
         {details.length > 0 && <path d={linePath(regular, details)} fill={palette.description} />}
       </svg>
     </div>,
-    { ...size },
+    {
+      ...size,
+      headers: {
+        "Cache-Control": "public, max-age=31536000, s-maxage=31536000, immutable",
+      },
+    },
   );
 }
 

@@ -589,6 +589,47 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
       },
     ];
     assert.equal(validateScbInPlaceRefresh(shadowedBase, narrowedWildcard).ok, true);
+
+    // Appending an unrestricted duplicate behind a restrictive endpoint MUST
+    // fail for both inject grants (union semantics) and placeholder grants.
+    const injectBase = {
+      spec_version: "0.1",
+      grant_id: "gr-inject-1",
+      expires_at: expiresAt,
+      mode: "inject",
+      profile: {
+        spec_version: "0.1",
+        id: "p-inject",
+        credentials: [
+          {
+            id: "token",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [
+          {
+            host: "api.example.test",
+            port: 443,
+            rules: [{ action: "allow", methods: ["GET"], paths: ["/v1/**"] }],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          secret: { kind: "inline", value: "real-inject-secret-alpha" },
+        },
+      },
+    };
+    const widenedInject = structuredClone(injectBase);
+    widenedInject.profile.endpoints.push({ host: "api.example.test", port: 443 });
+    assert.equal(validateScbInPlaceRefresh(injectBase, widenedInject).ok, false);
+
+    const duplicatedPlaceholder = structuredClone(base);
+    duplicatedPlaceholder.profile.endpoints.push({
+      host: "api.example.test",
+      port: 443,
+    });
+    assert.equal(validateScbInPlaceRefresh(base, duplicatedPlaceholder).ok, false);
   });
 
   it("canonicalizeRequestPath handles valid paths and rejects malformed ones", () => {

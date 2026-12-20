@@ -1478,6 +1478,24 @@ export function validateScbInPlaceRefresh(
           (oldEp.port ?? 443) === nextPort &&
           endpointAuthorizedCredentialIds(oldEp, existing).has(credId),
       );
+
+      if (nextMode === "inject") {
+        // Inject enforcement evaluates EVERY matching endpoint (union semantics),
+        // so earlier endpoints never shadow later ones: every refreshed endpoint
+        // must itself be directly covered by an existing endpoint without widening.
+        const covered = oldEpsForCred.some(
+          (oldEp) =>
+            hostPatternCovers(oldEp.host, nextEp.host) &&
+            rulesDoNotWiden(oldEp.rules, nextEp.rules),
+        );
+        if (!covered) {
+          reasons.push(
+            `in-place refresh cannot widen inject endpoint "${nextEp.host}:${nextPort}" or its L7 rules for credential "${credId}" beyond existing grant (§7.2)`,
+          );
+        }
+        continue;
+      }
+
       const firstCoveringIdx = oldEpsForCred.findIndex((oldEp) =>
         hostPatternCovers(oldEp.host, nextEp.host),
       );
@@ -1488,29 +1506,32 @@ export function validateScbInPlaceRefresh(
         continue;
       }
 
-      // Runtime enforcement selects the first matching endpoint. Check every
-      // existing endpoint up through firstCoveringIdx that overlaps nextEp:
-      // removing or reordering an earlier restrictive endpoint would expose
-      // previously denied paths under a later permissive endpoint.
-      let widened = false;
-      for (let m = 0; m <= firstCoveringIdx; m += 1) {
-        const oldEp = oldEpsForCred[m]!;
-        if (!hostsOverlap(oldEp.host, nextEp.host)) {
-          continue;
-        }
-        if (rulesDoNotWiden(oldEp.rules, nextEp.rules)) {
-          continue;
-        }
-        const overlapPattern = m < firstCoveringIdx ? oldEp.host : nextEp.host;
-        const stillShadowedInNext = earlierNextEps.some(
-          (earlierEp) =>
-            (earlierEp.port ?? 443) === nextPort &&
-            endpointAuthorizedCredentialIds(earlierEp, next).has(credId) &&
-            hostPatternCovers(earlierEp.host, overlapPattern),
-        );
-        if (!stillShadowedInNext) {
-          widened = true;
-          break;
+      // Placeholder enforcement selects the first matching endpoint. Check the
+      // covering endpoint directly (no shadowing exemption for redundant
+      // permissive duplicates) AND every earlier overlapping existing endpoint
+      // up to firstCoveringIdx so removing or reordering a restrictive endpoint
+      // cannot expose previously denied paths under a later permissive endpoint.
+      const coveringEp = oldEpsForCred[firstCoveringIdx]!;
+      let widened = !rulesDoNotWiden(coveringEp.rules, nextEp.rules);
+      if (!widened) {
+        for (let m = 0; m < firstCoveringIdx; m += 1) {
+          const oldEp = oldEpsForCred[m]!;
+          if (!hostsOverlap(oldEp.host, nextEp.host)) {
+            continue;
+          }
+          if (rulesDoNotWiden(oldEp.rules, nextEp.rules)) {
+            continue;
+          }
+          const stillShadowedInNext = earlierNextEps.some(
+            (earlierEp) =>
+              (earlierEp.port ?? 443) === nextPort &&
+              endpointAuthorizedCredentialIds(earlierEp, next).has(credId) &&
+              hostPatternCovers(earlierEp.host, oldEp.host),
+          );
+          if (!stillShadowedInNext) {
+            widened = true;
+            break;
+          }
         }
       }
       if (widened) {

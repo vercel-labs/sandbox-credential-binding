@@ -547,6 +547,48 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
       paths: ["/v1/secrets/**"],
     });
     assert.equal(validateScbInPlaceRefresh(base, narrowedWithExtraDeny).ok, true);
+
+    // Overlapping endpoints: removing or reordering an earlier restrictive
+    // shadowing endpoint ahead of a broader permissive wildcard MUST fail.
+    const shadowedBase = structuredClone(base);
+    shadowedBase.profile.endpoints = [
+      {
+        host: "api.example.test",
+        port: 443,
+        rules: [{ action: "deny", paths: ["/admin/**"] }],
+      },
+      {
+        host: "*.example.test",
+        port: 443,
+      },
+    ];
+
+    const droppedShadow = structuredClone(shadowedBase);
+    droppedShadow.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    assert.equal(validateScbInPlaceRefresh(shadowedBase, droppedShadow).ok, false);
+
+    const reorderedShadow = structuredClone(shadowedBase);
+    reorderedShadow.profile.endpoints = [
+      shadowedBase.profile.endpoints[1],
+      shadowedBase.profile.endpoints[0],
+    ];
+    assert.equal(validateScbInPlaceRefresh(shadowedBase, reorderedShadow).ok, false);
+
+    // Keeping the shadowing endpoint in order, or carrying its deny onto the
+    // broader wildcard itself, is non-widening and allowed.
+    const preservedShadow = structuredClone(shadowedBase);
+    preservedShadow.bindings.token.secret.value = "real-secret-gamma";
+    assert.equal(validateScbInPlaceRefresh(shadowedBase, preservedShadow).ok, true);
+
+    const narrowedWildcard = structuredClone(shadowedBase);
+    narrowedWildcard.profile.endpoints = [
+      {
+        host: "*.example.test",
+        port: 443,
+        rules: [{ action: "deny", paths: ["/admin/**"] }],
+      },
+    ];
+    assert.equal(validateScbInPlaceRefresh(shadowedBase, narrowedWildcard).ok, true);
   });
 
   it("canonicalizeRequestPath handles valid paths and rejects malformed ones", () => {

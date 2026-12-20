@@ -274,6 +274,9 @@ function sendNodeJsonError(
   status: number,
   error: string,
 ): void {
+  if (res.destroyed || res.headersSent) {
+    return;
+  }
   const payload = JSON.stringify({ error });
   res.writeHead(status, {
     "content-type": "application/json",
@@ -308,12 +311,19 @@ export function createVercelSandboxNodeHandler(
       rawPairs.push([req.rawHeaders[i]!, req.rawHeaders[i + 1]!]);
     }
 
-    const evaluated = await evaluateForwardedRequest(
-      req.method ?? "GET",
-      rawPairs,
-      verifier,
-      options,
-    );
+    let evaluated: CoreEvaluationStepResult;
+    try {
+      evaluated = await evaluateForwardedRequest(
+        req.method ?? "GET",
+        rawPairs,
+        verifier,
+        options,
+      );
+    } catch {
+      req.resume();
+      sendNodeJsonError(res, 503, "scb_store_error");
+      return;
+    }
     if (!evaluated.ok) {
       req.resume();
       sendNodeJsonError(res, evaluated.status, evaluated.error);
@@ -357,6 +367,7 @@ export function createVercelSandboxNodeHandler(
       });
       upstream.body.pipe(res);
     } catch (err) {
+      req.resume();
       if (err instanceof UpstreamSsrfBlockedError) {
         sendNodeJsonError(res, 403, "scb_upstream_blocked");
         return;
@@ -388,12 +399,23 @@ export function createVercelSandboxFetchHandler(
       rawPairs.push([name, value]);
     });
 
-    const evaluated = await evaluateForwardedRequest(
-      req.method,
-      rawPairs,
-      verifier,
-      options,
-    );
+    let evaluated: CoreEvaluationStepResult;
+    try {
+      evaluated = await evaluateForwardedRequest(
+        req.method,
+        rawPairs,
+        verifier,
+        options,
+      );
+    } catch {
+      return new Response(JSON.stringify({ error: "scb_store_error" }), {
+        status: 503,
+        headers: {
+          "content-type": "application/json",
+          "cache-control": "private, no-store",
+        },
+      });
+    }
     if (!evaluated.ok) {
       return new Response(JSON.stringify({ error: evaluated.error }), {
         status: evaluated.status,

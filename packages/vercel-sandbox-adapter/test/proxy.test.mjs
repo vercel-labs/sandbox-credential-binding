@@ -851,6 +851,58 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
       await new Promise((resolve) => server.close(resolve));
     }
   });
+
+  it("returns 503 scb_store_error instead of throwing unhandled rejections when grantStore fails", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const failingStore = {
+      async getSessionState() {
+        throw new Error("simulated backend store timeout");
+      },
+    };
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: failingStore,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    await new Promise((resolve) => sock.once("connect", resolve));
+    try {
+      const res = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(res.status, 503);
+      assert.deepEqual(JSON.parse(res.body), { error: "scb_store_error" });
+    } finally {
+      sock.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
 
 describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
@@ -1019,5 +1071,32 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
     assert.equal(compRes.headers.get("content-encoding"), null);
     assert.equal(compRes.headers.get("content-length"), null);
     assert.equal(await compRes.text(), "decompressed-payload");
+
+    // Fails closed with 503 scb_store_error when grantStore rejects.
+    const failingFetchHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: {
+        async getSessionState() {
+          throw new Error("simulated backend store timeout");
+        },
+      },
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+    });
+    const storeErrRes = await failingFetchHandler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/items",
+        },
+      }),
+    );
+    assert.equal(storeErrRes.status, 503);
+    assert.deepEqual(await storeErrRes.json(), { error: "scb_store_error" });
   });
 });

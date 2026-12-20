@@ -6,6 +6,7 @@ import {
   compilePathGlobToRe2,
   hostMatchesPattern,
   hostPatternCovers,
+  hostsOverlap,
 } from "./glob.ts";
 import type {
   ScbCapability,
@@ -1465,28 +1466,58 @@ export function validateScbInPlaceRefresh(
     }
   }
 
-  for (const nextEp of next.profile.endpoints) {
+  for (let nextIdx = 0; nextIdx < next.profile.endpoints.length; nextIdx += 1) {
+    const nextEp = next.profile.endpoints[nextIdx]!;
     const nextPort = nextEp.port ?? 443;
     const nextCreds = endpointAuthorizedCredentialIds(nextEp, next);
-    const covered = existing.profile.endpoints.some((oldEp) => {
-      if (
-        (oldEp.port ?? 443) !== nextPort ||
-        !hostPatternCovers(oldEp.host, nextEp.host)
-      ) {
-        return false;
+    const earlierNextEps = next.profile.endpoints.slice(0, nextIdx);
+
+    for (const credId of nextCreds) {
+      const oldEpsForCred = existing.profile.endpoints.filter(
+        (oldEp) =>
+          (oldEp.port ?? 443) === nextPort &&
+          endpointAuthorizedCredentialIds(oldEp, existing).has(credId),
+      );
+      const firstCoveringIdx = oldEpsForCred.findIndex((oldEp) =>
+        hostPatternCovers(oldEp.host, nextEp.host),
+      );
+      if (firstCoveringIdx === -1) {
+        reasons.push(
+          `in-place refresh cannot widen endpoint "${nextEp.host}:${nextPort}" or authorize credential "${credId}" beyond existing grant (§7.2)`,
+        );
+        continue;
       }
-      const oldCreds = endpointAuthorizedCredentialIds(oldEp, existing);
-      for (const credId of nextCreds) {
-        if (!oldCreds.has(credId)) {
-          return false;
+
+      // Runtime enforcement selects the first matching endpoint. Check every
+      // existing endpoint up through firstCoveringIdx that overlaps nextEp:
+      // removing or reordering an earlier restrictive endpoint would expose
+      // previously denied paths under a later permissive endpoint.
+      let widened = false;
+      for (let m = 0; m <= firstCoveringIdx; m += 1) {
+        const oldEp = oldEpsForCred[m]!;
+        if (!hostsOverlap(oldEp.host, nextEp.host)) {
+          continue;
+        }
+        if (rulesDoNotWiden(oldEp.rules, nextEp.rules)) {
+          continue;
+        }
+        const overlapPattern = m < firstCoveringIdx ? oldEp.host : nextEp.host;
+        const stillShadowedInNext = earlierNextEps.some(
+          (earlierEp) =>
+            (earlierEp.port ?? 443) === nextPort &&
+            endpointAuthorizedCredentialIds(earlierEp, next).has(credId) &&
+            hostPatternCovers(earlierEp.host, overlapPattern),
+        );
+        if (!stillShadowedInNext) {
+          widened = true;
+          break;
         }
       }
-      return rulesDoNotWiden(oldEp.rules, nextEp.rules);
-    });
-    if (!covered) {
-      reasons.push(
-        `in-place refresh cannot widen endpoint "${nextEp.host}:${nextPort}", its authorized credentials, or its L7 rules beyond existing grant (§7.2)`,
-      );
+      if (widened) {
+        reasons.push(
+          `in-place refresh cannot widen effective L7 rules on "${nextEp.host}:${nextPort}" for credential "${credId}" by modifying, removing, or reordering overlapping endpoints (§7.2)`,
+        );
+      }
     }
   }
 

@@ -1,8 +1,12 @@
 export {
+  DEFAULT_EVALUATOR_CAPABILITIES,
   DEFAULT_PLACEHOLDER_PREFIX,
+  canonicalizeRequestPath,
   compilePathGlobToRe2,
   computeRequiredCapabilities,
   escapeRe2,
+  evaluateEndpointRules,
+  evaluateScbHttpRequest,
   hostMatchesPattern,
   hostPatternCovers,
   hostsOverlap,
@@ -12,15 +16,29 @@ export {
   isValidPathGlob,
   isValidPlaceholderValue,
   isValidRfc3339Timestamp,
+  matchPathGlob,
   mintScbPlaceholder,
+  rfc3986PercentEncode,
   sortCapabilities,
   validateScbGrant,
   validateScbGrantBatch,
+  validateScbInPlaceRefresh,
 } from "../../scb-core/src/index.ts";
 
+export { lowerScbGrantsToForwardPolicy } from "./forward.ts";
+export { compileVercelSandboxPolicy } from "./hybrid.ts";
 export { lowerScbGrantsToNetworkPolicy } from "./lower.ts";
 
 export type {
+  ForwardLowerFailure,
+  ForwardLowerOptions,
+  ForwardLowerResult,
+  ForwardLowerSuccess,
+  HybridCompileFailure,
+  HybridCompileOptions,
+  HybridCompileResult,
+  HybridCompileSuccess,
+  HybridTierRoute,
   LowerFailure,
   LowerOptions,
   LowerResult,

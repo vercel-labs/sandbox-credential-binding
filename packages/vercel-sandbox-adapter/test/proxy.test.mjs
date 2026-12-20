@@ -1,0 +1,1102 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
+import { createServer } from "node:http";
+import net from "node:net";
+import { Readable } from "node:stream";
+import { describe, it } from "node:test";
+
+import {
+  UpstreamSsrfBlockedError,
+  createInMemorySessionGrantStore,
+  createNodeHttpsUpstreamTransport,
+  createSandboxOidcVerifier,
+  createVercelSandboxFetchHandler,
+  createVercelSandboxNodeHandler,
+  formatSessionKey,
+  isBlockedUpstreamIp,
+  openSessionState,
+  sealSessionState,
+} from "../src/proxy/index.ts";
+import { shouldStreamUpstreamRequestBody } from "../src/proxy/upstream.ts";
+
+const FORWARD_URL = "https://scb-proxy.example.com/v1/egress";
+const TEAM_ID = "team_test_001";
+const PROJECT_ID = "prj_test_001";
+const SESSION_ID = "sbx_session_initial_001";
+const NOW_MS = Date.parse("2026-12-20T00:00:00.000Z");
+const EXPIRES_AT = new Date(NOW_MS + 300_000).toISOString();
+
+function makeRsaKeypair(kid) {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+  });
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" };
+  return { kid, jwk, privateKey };
+}
+
+function signJwt(header, payload, privateKey) {
+  const h = Buffer.from(JSON.stringify(header)).toString("base64url");
+  const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const input = `${h}.${p}`;
+  const sig = cryptoSign("RSA-SHA256", Buffer.from(input, "utf8"), privateKey);
+  return `${input}.${sig.toString("base64url")}`;
+}
+
+function makeSandboxClaims(overrides = {}) {
+  const nowSec = Math.floor(NOW_MS / 1000);
+  return {
+    iss: `https://oidc.vercel.com/${TEAM_ID}`,
+    aud: FORWARD_URL,
+    sub: `team:${TEAM_ID}:project:${PROJECT_ID}:sandbox:${SESSION_ID}`,
+    team_id: TEAM_ID,
+    project_id: PROJECT_ID,
+    sandbox_id: SESSION_ID,
+    sandbox_name: "agent-sandbox-1",
+    workload_type: "sandbox",
+    iat: nowSec,
+    exp: nowSec + 3600,
+    ...overrides,
+  };
+}
+
+function makeBearerGrant(secretValue, overrides = {}) {
+  return {
+    spec_version: "0.1",
+    grant_id: "gr-bearer",
+    mode: "placeholder",
+    expires_at: EXPIRES_AT,
+    profile: {
+      spec_version: "0.1",
+      id: "api-profile",
+      credentials: [
+        {
+          id: "token",
+          env: ["API_TOKEN"],
+          placements: [{ kind: "authorization", scheme: "bearer" }],
+        },
+      ],
+      endpoints: [
+        {
+          host: "api.example.test",
+          port: 443,
+          rules: [
+            { action: "allow", methods: ["GET", "POST"], paths: ["/v1/**"] },
+            { action: "deny", methods: ["GET", "POST"], paths: ["/admin/**"] },
+          ],
+        },
+      ],
+    },
+    bindings: {
+      token: {
+        placeholder: "scb_ph_v1_proxyBearerTestPlaceholder01",
+        secret: { kind: "inline", value: secretValue },
+      },
+    },
+    ...overrides,
+  };
+}
+
+function makeApiKeyGrant() {
+  return {
+    spec_version: "0.1",
+    grant_id: "gr-apikey",
+    mode: "placeholder",
+    expires_at: EXPIRES_AT,
+    profile: {
+      spec_version: "0.1",
+      id: "apikey-profile",
+      credentials: [
+        {
+          id: "key",
+          placements: [{ kind: "header", name: "X-API-Key", prefix: "Token " }],
+        },
+      ],
+      endpoints: [{ host: "api.example.test", port: 443 }],
+    },
+    bindings: {
+      key: {
+        placeholder: "scb_ph_v1_proxyApiKeyTestPlaceholder02",
+        secret: { kind: "inline", value: "real-custom-api-key" },
+      },
+    },
+  };
+}
+
+function makeGitBasicGrant() {
+  return {
+    spec_version: "0.1",
+    grant_id: "gr-git",
+    mode: "placeholder",
+    expires_at: EXPIRES_AT,
+    profile: {
+      spec_version: "0.1",
+      id: "git-profile",
+      credentials: [
+        {
+          id: "git_token",
+          placements: [{ kind: "authorization_basic_password" }],
+        },
+      ],
+      endpoints: [{ host: "github.com", port: 443 }],
+    },
+    bindings: {
+      git_token: {
+        placeholder: "scb_ph_v1_proxyGitBasicPlaceholder003",
+        secret: { kind: "inline", value: "ghp_real:colon:token" },
+      },
+    },
+  };
+}
+
+function sendRawHttp1Request(sock, rawRequest) {
+  return new Promise((resolve, reject) => {
+    let buf = Buffer.alloc(0);
+    const onData = (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      const sep = buf.indexOf("\r\n\r\n");
+      if (sep === -1) return;
+      const head = buf.slice(0, sep).toString("utf8");
+      const lines = head.split("\r\n");
+      const status = Number(lines[0].split(" ")[1]);
+      const headers = {};
+      let contentLength = 0;
+      for (const line of lines.slice(1)) {
+        const idx = line.indexOf(":");
+        if (idx <= 0) continue;
+        const k = line.slice(0, idx).trim().toLowerCase();
+        const v = line.slice(idx + 1).trim();
+        headers[k] = v;
+        if (k === "content-length") contentLength = Number(v);
+      }
+      const rest = buf.slice(sep + 4);
+      if (rest.length >= contentLength) {
+        cleanup();
+        resolve({
+          status,
+          headers,
+          body: rest.slice(0, contentLength).toString("utf8"),
+        });
+      }
+    };
+    const onErr = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      sock.off("data", onData);
+      sock.off("error", onErr);
+    };
+    sock.on("data", onData);
+    sock.on("error", onErr);
+    sock.write(rawRequest);
+  });
+}
+
+describe("createSandboxOidcVerifier (zero-dep RS256 JWKS)", () => {
+  it("verifies valid RS256 sandbox JWT, rotates keys on unknown kid, and blocks untrusted teams before fetching JWKS", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const key2 = makeRsaKeypair("kid-2");
+    let activeKeys = [key1.jwk];
+    let jwksFetchCount = 0;
+    let clockMs = NOW_MS;
+
+    const verifier = createSandboxOidcVerifier({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      allowedProjectIds: [PROJECT_ID],
+      nowMs: () => clockMs,
+      jwksFetch: async (url) => {
+        jwksFetchCount += 1;
+        assert.equal(
+          url,
+          `https://oidc.vercel.com/${TEAM_ID}/.well-known/jwks.json`,
+        );
+        return new Response(JSON.stringify({ keys: activeKeys }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    // Disallowed team must fail closed BEFORE any JWKS network fetch.
+    const badTeamJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims({
+        team_id: "team_evil",
+        iss: "https://oidc.vercel.com/team_evil",
+      }),
+      key1.privateKey,
+    );
+    const badTeamRes = await verifier.verify(badTeamJwt);
+    assert.equal(badTeamRes.ok, false);
+    assert.equal(jwksFetchCount, 0);
+
+    // Valid JWT succeeds and caches JWKS.
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+    const ok1 = await verifier.verify(validJwt);
+    assert.equal(ok1.ok, true);
+    assert.equal(ok1.claims.sandbox_id, SESSION_ID);
+    assert.equal(jwksFetchCount, 1);
+
+    const ok2 = await verifier.verify(validJwt);
+    assert.equal(ok2.ok, true);
+    assert.equal(jwksFetchCount, 1);
+
+    // Wrong aud, wrong project, wrong workload_type, expired token all fail.
+    const wrongAud = await verifier.verify(
+      signJwt(
+        { alg: "RS256", kid: "kid-1" },
+        makeSandboxClaims({ aud: "https://other.example.com/proxy" }),
+        key1.privateKey,
+      ),
+    );
+    assert.equal(wrongAud.ok, false);
+
+    const wrongProj = await verifier.verify(
+      signJwt(
+        { alg: "RS256", kid: "kid-1" },
+        makeSandboxClaims({ project_id: "prj_other" }),
+        key1.privateKey,
+      ),
+    );
+    assert.equal(wrongProj.ok, false);
+
+    const expired = await verifier.verify(
+      signJwt(
+        { alg: "RS256", kid: "kid-1" },
+        makeSandboxClaims({ exp: Math.floor(NOW_MS / 1000) - 60 }),
+        key1.privateKey,
+      ),
+    );
+    assert.equal(expired.ok, false);
+
+    // Key rotation refreshes JWKS on unknown kid after cooldown.
+    activeKeys = [key2.jwk];
+    clockMs += 15_000;
+    const rotatedJwt = signJwt(
+      { alg: "RS256", kid: "kid-2" },
+      makeSandboxClaims(),
+      key2.privateKey,
+    );
+    const okRotated = await verifier.verify(rotatedJwt);
+    assert.equal(okRotated.ok, true);
+    assert.equal(jwksFetchCount, 2);
+  });
+});
+
+describe("sealSessionState & openSessionState (AES-256-GCM AAD-bound)", () => {
+  it("round-trips state, supports key-ring rotation, and rejects cross-session AAD replay or tampering", () => {
+    const k1 = randomBytes(32);
+    const k2 = randomBytes(32);
+    const keyA = { teamId: TEAM_ID, projectId: PROJECT_ID, sessionId: "sbx_A" };
+    const keyB = { teamId: TEAM_ID, projectId: PROJECT_ID, sessionId: "sbx_B" };
+    const state = {
+      grants: [makeBearerGrant("secret_sealed_v1")],
+      expectedSandboxName: "agent-sandbox-1",
+    };
+
+    const sealedV1 = sealSessionState(
+      keyA,
+      state,
+      { activeKid: "k1", keys: { k1 } },
+    );
+    assert.equal(sealedV1.includes("secret_sealed_v1"), false);
+
+    // Decrypting under rotated key ring still opens k1 envelopes.
+    const opened = openSessionState(keyA, sealedV1, {
+      activeKid: "k2",
+      keys: { k1, k2 },
+    });
+    assert.equal(opened.grants[0].bindings.token.secret.value, "secret_sealed_v1");
+    assert.equal(opened.expectedSandboxName, "agent-sandbox-1");
+
+    // Replaying keyA's sealed blob under keyB fails AAD verification.
+    assert.throws(() =>
+      openSessionState(keyB, sealedV1, { activeKid: "k2", keys: { k1, k2 } }),
+    );
+
+    // Tampering with ciphertext fails GCM tag verification.
+    const parts = sealedV1.split(".");
+    const tampered = `${parts[0]}.${parts[1]}.${parts[2]}.${parts[3]}.${parts[4]}A`;
+    assert.throws(() =>
+      openSessionState(keyA, tampered, { activeKid: "k1", keys: { k1 } }),
+    );
+
+    // Format key is unambiguous even when IDs contain delimiters.
+    assert.notEqual(
+      formatSessionKey({ teamId: "a|b", projectId: "c", sessionId: "d" }),
+      formatSessionKey({ teamId: "a", projectId: "b|c", sessionId: "d" }),
+    );
+  });
+});
+
+describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)", () => {
+  it("enforces refresh immutability, no-widening, and no-resurrection after revoke", async () => {
+    const store = createInMemorySessionGrantStore();
+    const key = { teamId: TEAM_ID, projectId: PROJECT_ID, sessionId: SESSION_ID };
+
+    assert.equal(
+      store.putSessionGrants(key, [makeBearerGrant("secret_alpha_1")]).ok,
+      true,
+    );
+
+    // Valid rotation succeeds.
+    assert.equal(
+      store.upsertSessionGrant(key, makeBearerGrant("secret_alpha_2")).ok,
+      true,
+    );
+    const st = await store.getSessionState(key);
+    assert.equal(st.grants[0].bindings.token.secret.value, "secret_alpha_2");
+
+    // Widening endpoint fails closed.
+    const widened = makeBearerGrant("secret_alpha_3");
+    widened.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const widenRes = store.upsertSessionGrant(key, widened);
+    assert.equal(widenRes.ok, false);
+    assert.equal(widenRes.error, "scb_grant_conflict");
+
+    // Revoke retains tombstone and blocks resurrection of the same grant_id.
+    assert.equal(store.revokeSessionGrant(key, "gr-bearer"), true);
+    const resurrect = store.upsertSessionGrant(
+      key,
+      makeBearerGrant("secret_alpha_4"),
+    );
+    assert.equal(resurrect.ok, false);
+    assert.equal(resurrect.error, "scb_grant_conflict");
+  });
+});
+
+describe("isBlockedUpstreamIp (SSRF private/loopback/link-local defense)", () => {
+  it("blocks private, loopback, metadata, and IPv4-mapped IPv6 addresses while allowing public IPs", () => {
+    for (const blocked of [
+      "0.0.0.0",
+      "127.0.0.1",
+      "10.0.0.5",
+      "100.64.0.1",
+      "169.254.169.254",
+      "172.16.0.1",
+      "192.168.1.10",
+      "224.0.0.1",
+      "::",
+      "::1",
+      "fc00::1",
+      "fd12:3456::1",
+      "fe80::1",
+      "ff02::1",
+      "64:ff9b::1.1.1.1",
+      "::ffff:127.0.0.1",
+      "::ffff:169.254.169.254",
+      "::ffff:7f00:1",
+    ]) {
+      assert.equal(isBlockedUpstreamIp(blocked), true, `expected ${blocked} to be blocked`);
+    }
+
+    for (const allowed of [
+      "1.1.1.1",
+      "8.8.8.8",
+      "140.82.121.4",
+      "2606:4700:4700::1111",
+      "::ffff:1.1.1.1",
+    ]) {
+      assert.equal(isBlockedUpstreamIp(allowed), false, `expected ${allowed} to be allowed`);
+    }
+  });
+});
+
+describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)", () => {
+  it("enforces SCB-01/02/08/09/10/11/12/16/7.4 over real HTTP/1.1 keep-alive sockets", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    assert.equal(
+      store.putSessionGrants(
+        sessionKey,
+        [makeBearerGrant("secret_v1"), makeApiKeyGrant(), makeGitBasicGrant()],
+        { expectedSandboxName: "agent-sandbox-1" },
+      ).ok,
+      true,
+    );
+
+    const capturedUpstream = [];
+    const upstreamTransport = async (req) => {
+      const chunks = [];
+      for await (const chunk of req.body) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      capturedUpstream.push({
+        method: req.method,
+        host: req.host,
+        port: req.port,
+        path: req.path,
+        headers: req.headers,
+        body: bodyStr,
+      });
+
+      if (req.path === "/v1/redirect") {
+        const msg = JSON.stringify({ redirected: false });
+        return {
+          status: 302,
+          headers: [
+            ["location", "https://evil.example.test/steal"],
+            ["content-type", "application/json"],
+            ["content-length", String(Buffer.byteLength(msg))],
+          ],
+          body: Readable.from([msg]),
+        };
+      }
+
+      const payload = JSON.stringify({
+        ok: true,
+        upstreamHost: req.host,
+        upstreamPath: req.path,
+        upstreamHeaders: Object.fromEntries(
+          req.headers.map(([k, v]) => [k.toLowerCase(), v]),
+        ),
+        upstreamBody: bodyStr,
+      });
+      return {
+        status: 200,
+        headers: [
+          ["content-type", "application/json"],
+          ["content-length", String(Buffer.byteLength(payload))],
+        ],
+        body: Readable.from([payload]),
+      };
+    };
+
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      allowedProjectIds: [PROJECT_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamTransport,
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    await new Promise((resolve) => sock.once("connect", resolve));
+
+    try {
+      // 1. First keep-alive request: substitutes secret_v1, scrubs internal headers, preserves body (SCB-11).
+      const body1 = JSON.stringify({
+        prompt: "echo scb_ph_v1_proxyBearerTestPlaceholder01",
+      });
+      const r1 = await sendRawHttp1Request(
+        sock,
+        [
+          "POST /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "X-Vercel-Oidc-Token: forged-oidc",
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Port: 443",
+          "Vercel-Forwarded-Path: /v1//items/./1?keep=a+b",
+          "Authorization: bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "Content-Type: application/json",
+          `Content-Length: ${Buffer.byteLength(body1)}`,
+          "",
+          body1,
+        ].join("\r\n"),
+      );
+      assert.equal(r1.status, 200);
+      const j1 = JSON.parse(r1.body);
+      assert.equal(j1.upstreamHeaders.authorization, "bearer secret_v1");
+      assert.equal(j1.upstreamPath, "/v1/items/1?keep=a+b");
+      assert.equal(j1.upstreamBody, body1);
+      assert.equal(j1.upstreamHeaders["vercel-sandbox-oidc-token"], undefined);
+      assert.equal(j1.upstreamHeaders["x-vercel-oidc-token"], undefined);
+      assert.equal(j1.upstreamHeaders["vercel-forwarded-host"], undefined);
+
+      // 2. Rotate secret in-place WITHOUT closing the keep-alive socket (SCB-10)!
+      assert.equal(
+        store.upsertSessionGrant(sessionKey, makeBearerGrant("secret_v2")).ok,
+        true,
+      );
+      const r2 = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(r2.status, 200);
+      assert.equal(
+        JSON.parse(r2.body).upstreamHeaders.authorization,
+        "Bearer secret_v2",
+      );
+
+      // 3. SCB-12: Duplicate bound custom header X-API-Key rejected 400 scb_duplicate_slot via req.rawHeaders!
+      const rDup = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "X-API-Key: Token scb_ph_v1_proxyApiKeyTestPlaceholder02",
+          "X-API-Key: Token second-header",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rDup.status, 400);
+      assert.deepEqual(JSON.parse(rDup.body), { error: "scb_duplicate_slot" });
+
+      // 4. SCB-16: Raw path traversal (%2e%2e -> 403 scb_endpoint_denied; %2f & \ -> 400 scb_malformed_path).
+      const rTrav = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/ok/%2e%2e/%2e%2e/admin/keys",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rTrav.status, 403);
+      assert.deepEqual(JSON.parse(rTrav.body), { error: "scb_endpoint_denied" });
+
+      const rPct2f = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/ok%2fadmin",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rPct2f.status, 400);
+      assert.deepEqual(JSON.parse(rPct2f.body), { error: "scb_malformed_path" });
+
+      // 5. SCB-02: Basic auth password substitution preserving username.
+      const basicEncoded = Buffer.from(
+        "x-access-token:scb_ph_v1_proxyGitBasicPlaceholder003",
+      ).toString("base64");
+      const rGit = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: github.com",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /org/repo.git/info/refs?service=git-upload-pack",
+          `Authorization: Basic ${basicEncoded}`,
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rGit.status, 200);
+      const expectedBasic = Buffer.from(
+        "x-access-token:ghp_real:colon:token",
+      ).toString("base64");
+      assert.equal(
+        JSON.parse(rGit.body).upstreamHeaders.authorization,
+        `Basic ${expectedBasic}`,
+      );
+
+      // 6. 302 redirect is returned verbatim without following!
+      const r302 = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/redirect",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(r302.status, 302);
+      assert.equal(r302.headers.location, "https://evil.example.test/steal");
+
+      // 7. Revoke grant mid-connection on the SAME keep-alive socket (SCB-09)!
+      assert.equal(store.revokeSessionGrant(sessionKey, "gr-bearer"), true);
+      const rRevoked = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rRevoked.status, 403);
+      assert.deepEqual(JSON.parse(rRevoked.body), {
+        error: "scb_grant_revoked",
+      });
+
+      // 8. SCB-7.4: Resumed/forked sandbox with a fresh sandbox_id fails closed 403 scb_session_unauthorized!
+      const forkedJwt = signJwt(
+        { alg: "RS256", kid: "kid-1" },
+        makeSandboxClaims({
+          sandbox_id: "sbx_session_forked_002",
+          sandbox_name: "agent-sandbox-1",
+        }),
+        key1.privateKey,
+      );
+      const rFork = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${forkedJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rFork.status, 403);
+      assert.deepEqual(JSON.parse(rFork.body), {
+        error: "scb_session_unauthorized",
+      });
+
+      // 9. expectedSandboxName mismatch fails closed 403 scb_session_unauthorized.
+      const wrongNameJwt = signJwt(
+        { alg: "RS256", kid: "kid-1" },
+        makeSandboxClaims({ sandbox_name: "wrong-sandbox-name" }),
+        key1.privateKey,
+      );
+      const rWrongName = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${wrongNameJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rWrongName.status, 403);
+      assert.deepEqual(JSON.parse(rWrongName.body), {
+        error: "scb_session_unauthorized",
+      });
+    } finally {
+      sock.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("blocks private/loopback upstream DNS resolution and literal IPv4/IPv6 addresses by default", async () => {
+    const transport = createNodeHttpsUpstreamTransport();
+    for (const host of ["localhost", "127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "[::1]"]) {
+      await assert.rejects(
+        () =>
+          transport({
+            method: "GET",
+            host,
+            port: 443,
+            path: "/v1/secret",
+            headers: [],
+            body: Readable.from([]),
+          }),
+        (err) => err instanceof UpstreamSsrfBlockedError,
+        `expected ${host} to fail closed with UpstreamSsrfBlockedError`,
+      );
+    }
+  });
+
+  it("streams GET request bodies when Content-Length > 0 or Transfer-Encoding is present", () => {
+    assert.equal(shouldStreamUpstreamRequestBody("HEAD", [["Content-Length", "12"]]), false);
+    assert.equal(shouldStreamUpstreamRequestBody("GET", []), false);
+    assert.equal(shouldStreamUpstreamRequestBody("GET", [["Content-Length", "0"]]), false);
+    assert.equal(shouldStreamUpstreamRequestBody("GET", [["Content-Length", "12"]]), true);
+    assert.equal(
+      shouldStreamUpstreamRequestBody("GET", [["Transfer-Encoding", "chunked"]]),
+      true,
+    );
+    assert.equal(shouldStreamUpstreamRequestBody("POST", []), true);
+  });
+
+  it("handles mid-stream upstream response errors after headers without crashing the process", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_stream_err")]);
+
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamTransport: async () => {
+        let pushed = false;
+        const body = new Readable({
+          read() {
+            if (pushed) return;
+            pushed = true;
+            this.push("partial-chunk");
+            setImmediate(() => this.destroy(new Error("simulated upstream reset")));
+          },
+        });
+        return {
+          status: 200,
+          headers: [["content-type", "text/plain"]],
+          body,
+        };
+      },
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    try {
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      await new Promise((resolve) => sock.once("connect", resolve));
+      const chunks = [];
+      sock.on("data", (chunk) => chunks.push(chunk));
+      const closed = new Promise((resolve) => sock.once("close", resolve));
+      sock.write(
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/stream",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      await closed;
+      const received = Buffer.concat(chunks).toString("utf8");
+      assert.match(received, /^HTTP\/1\.1 200 /);
+      assert.ok(
+        !received.endsWith("0\r\n\r\n"),
+        "aborted upstream stream must not terminate cleanly with final chunk",
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+
+  it("returns 503 scb_store_error instead of throwing unhandled rejections when grantStore fails", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const failingStore = {
+      async getSessionState() {
+        throw new Error("simulated backend store timeout");
+      },
+    };
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: failingStore,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    await new Promise((resolve) => sock.once("connect", resolve));
+    try {
+      const res = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(res.status, 503);
+      assert.deepEqual(JSON.parse(res.body), { error: "scb_store_error" });
+    } finally {
+      sock.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
+});
+
+describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
+  it("preserves raw Vercel-Forwarded-Path (SCB-16), enforces unknown session policy, and supports passthrough opt-in", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_fetch_v1")]);
+
+    const seenUpstream = [];
+    const upstreamFetch = async (url, init) => {
+      seenUpstream.push({
+        url,
+        redirect: init?.redirect,
+        auth: new Headers(init?.headers).get("authorization"),
+        oidc: new Headers(init?.headers).get("vercel-sandbox-oidc-token"),
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+
+    const handler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch,
+    });
+
+    const jwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    // Valid request substitutes secret and strips OIDC header with redirect: manual.
+    const okRes = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1//items/./42?a=1",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(seenUpstream.length, 1);
+    assert.equal(seenUpstream[0].url, "https://api.example.test/v1/items/42?a=1");
+    assert.equal(seenUpstream[0].redirect, "manual");
+    assert.equal(seenUpstream[0].auth, "Bearer secret_fetch_v1");
+    assert.equal(seenUpstream[0].oidc, null);
+
+    // SCB-16 raw path traversal works cleanly on Web Fetch adapter!
+    const travRes = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/ok/%2e%2e/%2e%2e/admin/keys",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(travRes.status, 403);
+    assert.deepEqual(await travRes.json(), { error: "scb_endpoint_denied" });
+
+    const pct2fRes = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/ok%2fadmin",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(pct2fRes.status, 400);
+    assert.deepEqual(await pct2fRes.json(), { error: "scb_malformed_path" });
+
+    // Unknown session fails closed by default; passthrough opt-in forwards unauthenticated without substitution.
+    const unknownJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims({ sandbox_id: "sbx_unknown_999" }),
+      key1.privateKey,
+    );
+    const denyRes = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": unknownJwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/public",
+        },
+      }),
+    );
+    assert.equal(denyRes.status, 403);
+
+    const passthroughHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      onUnknownSession: "passthrough",
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch,
+    });
+    const ptRes = await passthroughHandler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": unknownJwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/public",
+        },
+      }),
+    );
+    assert.equal(ptRes.status, 200);
+    assert.equal(seenUpstream[1].auth, null);
+
+    // Strips Content-Encoding and Content-Length when upstream response carries Content-Encoding.
+    const compressedHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () =>
+        new Response("decompressed-payload", {
+          status: 200,
+          headers: {
+            "content-type": "text/plain",
+            "content-encoding": "gzip",
+            "content-length": "999",
+          },
+        }),
+    });
+    const compRes = await compressedHandler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/compressed",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(compRes.status, 200);
+    assert.equal(compRes.headers.get("content-encoding"), null);
+    assert.equal(compRes.headers.get("content-length"), null);
+    assert.equal(await compRes.text(), "decompressed-payload");
+
+    // Fails closed with 503 scb_store_error when grantStore rejects.
+    const failingFetchHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: {
+        async getSessionState() {
+          throw new Error("simulated backend store timeout");
+        },
+      },
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+    });
+    const storeErrRes = await failingFetchHandler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/items",
+        },
+      }),
+    );
+    assert.equal(storeErrRes.status, 503);
+    assert.deepEqual(await storeErrRes.json(), { error: "scb_store_error" });
+  });
+});

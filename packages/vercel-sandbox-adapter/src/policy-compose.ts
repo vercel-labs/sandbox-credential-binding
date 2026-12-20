@@ -167,8 +167,9 @@ export function hasOuterPathScopedResponseRules(
   for (const activeHost of activeHosts) {
     for (const [outerKey, rules] of baseAllowMap.entries()) {
       if (
+        outerKey !== "*" &&
         outerKey !== activeHost &&
-        !hostPatternCovers(outerKey, activeHost)
+        !hostsOverlap(outerKey, activeHost)
       ) {
         continue;
       }
@@ -310,6 +311,7 @@ type MergedInjectBucket = {
 export class HostRuleLayers {
   private readonly matchHeaders = new Map<string, NetworkPolicyRule[]>();
   private readonly mergedInject = new Map<string, Map<string, MergedInjectBucket>>();
+  private readonly forwardRules = new Map<string, string>();
 
   addMatchHeader(host: string, rule: NetworkPolicyRule): void {
     let arr = this.matchHeaders.get(host);
@@ -318,6 +320,28 @@ export class HostRuleLayers {
       this.matchHeaders.set(host, arr);
     }
     arr.push(rule);
+  }
+
+  addForwardRule(host: string, forwardURL: string): void {
+    this.forwardRules.set(host, forwardURL);
+  }
+
+  mergeFrom(other: HostRuleLayers): void {
+    for (const [host, rules] of other.matchHeaders.entries()) {
+      for (const rule of rules) {
+        this.addMatchHeader(host, rule);
+      }
+    }
+    for (const [host, byMatch] of other.mergedInject.entries()) {
+      for (const bucket of byMatch.values()) {
+        for (const [wireName, value] of bucket.headers.entries()) {
+          this.addInjectHeader(host, bucket.match, wireName, value);
+        }
+      }
+    }
+    for (const [host, url] of other.forwardRules.entries()) {
+      this.addForwardRule(host, url);
+    }
   }
 
   /**
@@ -359,6 +383,7 @@ export class HostRuleLayers {
     const allHosts = new Set<string>([
       ...this.matchHeaders.keys(),
       ...this.mergedInject.keys(),
+      ...this.forwardRules.keys(),
     ]);
 
     const out = new Map<string, NetworkPolicyRule[]>();
@@ -379,6 +404,11 @@ export class HostRuleLayers {
             transform: [{ headers }],
           });
         }
+      }
+
+      const forwardURL = this.forwardRules.get(host);
+      if (forwardURL !== undefined) {
+        rules.push({ forwardURL });
       }
 
       if (rules.length > 0) {

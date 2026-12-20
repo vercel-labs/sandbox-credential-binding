@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_EVALUATOR_CAPABILITIES,
   canonicalizeRequestPath,
+  compilePathGlobToRe2,
   evaluateScbHttpRequest,
+  matchPathGlob,
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
 } from "../src/index.ts";
@@ -640,5 +642,77 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
     assert.equal(canonicalizeRequestPath("/v1/ok#frag").ok, false);
     assert.equal(canonicalizeRequestPath("/v1/ok%23frag").ok, false);
     assert.equal(canonicalizeRequestPath("/v1/.;/admin").ok, false);
+  });
+
+  it("matchPathGlob matches RE2 semantics without catastrophic backtracking", () => {
+    const globs = [
+      "/",
+      "/**",
+      "/**/",
+      "/v1/**",
+      "/v1/**/",
+      "/**/items",
+      "/**/items/",
+      "/v1/*/items",
+      "/v1/a*b*c/end",
+      "/v1/**/mid/**/end",
+      "/v1/**/mid/**/end/",
+    ];
+    const paths = [
+      "/",
+      "/v1",
+      "/v1/",
+      "/v1/a",
+      "/v1/a/",
+      "/v1/items",
+      "/v1/items/",
+      "/items",
+      "/items/",
+      "/x/y/items",
+      "/x/y/items/",
+      "/v1/abc/end",
+      "/v1/axxxbyyyc/end",
+      "/v1/axxxbyyyc/end/",
+      "/v1/mid/end",
+      "/v1/mid/end/",
+      "/v1/a/mid/b/c/end",
+      "/v1/a/mid/b/c/end/",
+      "/v1/mid/mid/end",
+      "/v2/items",
+      "//",
+      "//items",
+      "/v1//",
+    ];
+    for (const glob of globs) {
+      const re = new RegExp(compilePathGlobToRe2(glob));
+      for (const path of paths) {
+        assert.equal(
+          matchPathGlob(path, glob),
+          re.test(path),
+          `mismatch for glob=${glob} path=${path}`,
+        );
+      }
+    }
+
+    // Adversarial near-matching ReDoS inputs must complete in milliseconds.
+    const start = performance.now();
+    assert.equal(
+      matchPathGlob(
+        `/${"a".repeat(2000)}`,
+        `/${"*a".repeat(25)}*b`,
+      ),
+      false,
+    );
+    assert.equal(
+      matchPathGlob(
+        `/${"a/".repeat(60)}c`,
+        `${"/**/a".repeat(12)}/**/b`,
+      ),
+      false,
+    );
+    assert.ok(
+      performance.now() - start < 200,
+      "non-backtracking matchPathGlob must finish ReDoS probe quickly",
+    );
   });
 });

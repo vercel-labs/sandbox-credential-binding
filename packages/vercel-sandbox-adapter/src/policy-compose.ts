@@ -167,8 +167,9 @@ export function hasOuterPathScopedResponseRules(
   for (const activeHost of activeHosts) {
     for (const [outerKey, rules] of baseAllowMap.entries()) {
       if (
+        outerKey !== "*" &&
         outerKey !== activeHost &&
-        !hostPatternCovers(outerKey, activeHost)
+        !hostsOverlap(outerKey, activeHost)
       ) {
         continue;
       }

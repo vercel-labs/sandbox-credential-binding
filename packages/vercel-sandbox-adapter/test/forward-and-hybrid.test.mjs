@@ -244,6 +244,36 @@ describe("lowerScbGrantsToForwardPolicy (Tier 2 compiler)", () => {
     assert.equal(res.error, "scb_unsupported");
     assert.deepEqual(res.missing_capabilities, ["scb.path_template"]);
   });
+
+  it("fails closed when outer basePolicy has path-scoped response rules overlapping a Tier 2 host", () => {
+    const g = makeBearerGrant("gr-outer-path", "api.example.test");
+    const basePolicy = {
+      allow: {
+        "api.example.test": [
+          {
+            match: { path: "^/admin/.*" },
+            response: { statusCode: 403, body: "denied" },
+          },
+        ],
+      },
+    };
+    const standalone = lowerScbGrantsToForwardPolicy([g], {
+      forwardURL: FORWARD_URL,
+      basePolicy,
+      nowMs: NOW_MS,
+    });
+    assert.equal(standalone.ok, false);
+    assert.equal(standalone.error, "scb_grant_conflict");
+
+    const hybrid = compileVercelSandboxPolicy([g], {
+      tier1: { placeholderStrategy: "fail-closed" },
+      tier2: { forwardURL: FORWARD_URL },
+      basePolicy,
+      nowMs: NOW_MS,
+    });
+    assert.equal(hybrid.ok, false);
+    assert.equal(hybrid.error, "scb_grant_conflict");
+  });
 });
 
 describe("compileVercelSandboxPolicy (hybrid Tier 1 + Tier 2 compiler)", () => {

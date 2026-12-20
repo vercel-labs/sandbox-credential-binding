@@ -3,10 +3,10 @@
 // target paths before any URL normalization or Fetch Headers joining.
 
 import {
-  compilePathGlobToRe2,
   hostMatchesPattern,
   hostPatternCovers,
   hostsOverlap,
+  isValidPathGlob,
 } from "./glob.ts";
 import type {
   ScbCapability,
@@ -339,12 +339,127 @@ export function canonicalizeRequestPath(rawPath: string): CanonicalizePathResult
   return { ok: true, canonicalPath };
 }
 
+function matchSingleSegment(seg: string, pattern: string): boolean {
+  if (!pattern.includes("*")) {
+    return seg === pattern;
+  }
+  // A segment made solely of "*" matches one non-empty path segment (§6.4).
+  let onlyStars = true;
+  for (let i = 0; i < pattern.length; i += 1) {
+    if (pattern.charCodeAt(i) !== 42) {
+      onlyStars = false;
+      break;
+    }
+  }
+  if (onlyStars) {
+    return seg.length > 0;
+  }
+
+  let s = 0;
+  let p = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (s < seg.length) {
+    if (p < pattern.length && pattern.charCodeAt(p) === 42) {
+      while (p < pattern.length && pattern.charCodeAt(p) === 42) {
+        p += 1;
+      }
+      starIdx = p - 1;
+      matchIdx = s;
+    } else if (
+      p < pattern.length &&
+      pattern.charCodeAt(p) === seg.charCodeAt(s)
+    ) {
+      p += 1;
+      s += 1;
+    } else if (starIdx !== -1) {
+      p = starIdx + 1;
+      matchIdx += 1;
+      s = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern.charCodeAt(p) === 42) {
+    p += 1;
+  }
+  return p === pattern.length;
+}
+
 /**
- * Matches a canonical path against an SCB v0.1 `path-glob` (§6.4).
+ * Non-backtracking matcher for an SCB v0.1 `path-glob` (§6.4).
+ *
+ * Uses bounded segment-level dynamic programming and linear-time two-pointer
+ * single-segment matching instead of JavaScript `RegExp` so adversarial
+ * near-matching paths cannot trigger catastrophic backtracking.
  */
 export function matchPathGlob(canonicalPath: string, glob: string): boolean {
-  const re = new RegExp(compilePathGlobToRe2(glob));
-  return re.test(canonicalPath);
+  if (!isValidPathGlob(glob)) {
+    throw new Error(`Invalid SCB path-glob: ${JSON.stringify(glob)}`);
+  }
+  if (!canonicalPath.startsWith("/")) {
+    return false;
+  }
+  if (glob === "/") {
+    return canonicalPath === "/";
+  }
+
+  const hasTrailingSlash = glob.endsWith("/");
+  const body = hasTrailingSlash ? glob.slice(1, -1) : glob.slice(1);
+  const globSegments: string[] = [];
+  for (const seg of body.split("/")) {
+    if (seg === "**" && globSegments[globSegments.length - 1] === "**") {
+      continue;
+    }
+    globSegments.push(seg);
+  }
+
+  const pathEndsWithSlash = canonicalPath.endsWith("/");
+  if (globSegments.length === 1 && globSegments[0] === "**") {
+    return hasTrailingSlash ? pathEndsWithSlash : true;
+  }
+
+  const lastIsGlobstar = globSegments[globSegments.length - 1] === "**";
+  if (lastIsGlobstar) {
+    if (hasTrailingSlash && !pathEndsWithSlash) {
+      return false;
+    }
+  } else if (hasTrailingSlash !== pathEndsWithSlash) {
+    return false;
+  }
+
+  const pathSegments =
+    canonicalPath === "/"
+      ? []
+      : pathEndsWithSlash
+        ? canonicalPath.slice(1, -1).split("/")
+        : canonicalPath.slice(1).split("/");
+
+  const P = pathSegments.length;
+  let dp = new Array<boolean>(P + 1).fill(false);
+  dp[0] = true;
+
+  for (let i = 0; i < globSegments.length; i += 1) {
+    const gSeg = globSegments[i]!;
+    const isLast = i === globSegments.length - 1;
+    if (gSeg === "**") {
+      for (let j = 1; j <= P; j += 1) {
+        if (dp[j - 1] && (isLast || pathSegments[j - 1]!.length > 0)) {
+          dp[j] = true;
+        }
+      }
+    } else {
+      const next = new Array<boolean>(P + 1).fill(false);
+      for (let j = 0; j < P; j += 1) {
+        if (dp[j] && matchSingleSegment(pathSegments[j]!, gSeg)) {
+          next[j + 1] = true;
+        }
+      }
+      dp = next;
+    }
+  }
+
+  return dp[P] === true;
 }
 
 /**

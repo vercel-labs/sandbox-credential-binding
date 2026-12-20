@@ -13,6 +13,7 @@ import {
   HostRuleLayers,
   checkOuterPolicyCompatibility,
   composeNetworkPolicy,
+  hasOuterPathScopedResponseRules,
   validateBasePolicyOption,
 } from "./policy-compose.ts";
 import type {
@@ -283,6 +284,21 @@ export function compileForwardLayers(
   );
   if (!outerCheck.ok) {
     return fail("scb_grant_conflict", [], outerCheck.reasons);
+  }
+
+  // Outer basePolicy path-scoped response rules execute on Vercel's raw-path
+  // matcher before forwarding, whereas the Tier 2 proxy canonicalizes paths
+  // afterward without knowledge of basePolicy path denials. Fail closed until
+  // those path restrictions are represented in SCB endpoint rules or enforced
+  // against the canonical path in the proxy.
+  if (hasOuterPathScopedResponseRules(activeHosts, options.basePolicy)) {
+    return fail(
+      "scb_grant_conflict",
+      [],
+      [
+        "outer basePolicy contains path-scoped response rules overlapping Tier 2 forwarded host(s); raw-path outer denials can be bypassed via non-canonical paths that the Tier 2 proxy later canonicalizes — express path denials in SCB endpoint rules instead",
+      ],
+    );
   }
 
   const layers = new HostRuleLayers();

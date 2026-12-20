@@ -16,3 +16,4 @@ mechanisms built around the SCB v0.1 specification.
 ## Index
 
 - [RFC 0001: Lowering SCB v0.1 Grants to Vercel Sandbox `NetworkPolicy`](./0001-vercel-sandbox-lowering.md) — **Stage 2 (Draft Design)**
+- [RFC 0002: Session-Scoped `forwardURL` Proxy for Vercel Sandbox (Tier 2 `scb.core`)](./0002-vercel-sandbox-forward-proxy.md) — **Stage 1 (Proposal)**

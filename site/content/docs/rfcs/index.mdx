@@ -1,0 +1,37 @@
+---
+title: "RFCs"
+description: "Design proposals for extensions, runtime adapters, and companion mechanisms built around the SCB v0.1 specification."
+---
+
+{/* Generated from rfcs/ by scripts/sync-rfcs.ts. Edit rfcs/*.md instead. */}
+
+Canonical Markdown sources live in [`rfcs/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/rfcs) and accompany the [SCB v0.1 specification](/docs/spec-v0.1).
+
+## Proposals
+
+<Cards>
+  <Card title="RFC 0001: Lowering SCB v0.1 Grants to Vercel Sandbox NetworkPolicy" href="/docs/rfcs/0001-vercel-sandbox-lowering">
+    <span className="mb-2 inline-flex items-center gap-1.5 font-mono text-xs text-gray-900">
+      <span aria-hidden="true" className="size-1.5 rounded-full bg-blue-600 dark:bg-blue-400" />
+      {"Stage 2 · Draft Design · 2026-12-09"}
+    </span>
+    <span className="block">{"A control plane running sandboxes across both local microVMs and hosted Vercel Sandboxes needs to describe credential access once using SCB v0.1 Profiles and Resolved Proxy Grants."}</span>
+  </Card>
+  <Card title="RFC 0002: Session-Scoped forwardURL Proxy for Vercel Sandbox (Tier 2 scb.core)" href="/docs/rfcs/0002-vercel-sandbox-forward-proxy">
+    <span className="mb-2 inline-flex items-center gap-1.5 font-mono text-xs text-gray-900">
+      <span aria-hidden="true" className="size-1.5 rounded-full bg-amber-600 dark:bg-amber-400" />
+      {"Stage 1 · Proposal · 2026-12-19"}
+    </span>
+    <span className="block">{"This RFC proposes a concrete Tier 2 integration for Vercel Sandbox built on forwardURL and verified sandbox OIDC tokens, closing the conformance and secret-residency gaps that Tier 1 cannot enforce safely."}</span>
+  </Card>
+</Cards>
+
+## Stages
+
+| Stage | Label | Meaning |
+| --- | --- | --- |
+| Stage 0 | Idea | Rough sketch or problem note; not yet a concrete proposal. |
+| Stage 1 | Proposal | Problem and proposed direction are framed clearly enough to evaluate. |
+| Stage 2 | Draft Design | Detailed design with enough implementation or experimental evidence to harden. |
+| Stage 3 | Implemented, in Reconciliation | Shipped and reconciled against live runtime behavior and real users. |
+| Stage 4 | Settled | Stable contract backed by operational experience. |

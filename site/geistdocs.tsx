@@ -29,6 +29,7 @@ export const nav = [
   { label: "Standards", href: "/docs/standards" },
   { label: "Conformance", href: "/docs/conformance" },
   { label: "Spec v0.1", href: "/docs/spec-v0.1" },
+  { label: "RFCs", href: "/docs/rfcs" },
 ];
 
 export const title = "Sandbox Credential Binding (SCB)";
@@ -66,6 +67,11 @@ export const agent = {
       label: "Conformance",
       href: "/docs/conformance",
       description: "Executable test vectors SCB-01 through SCB-21",
+    },
+    {
+      label: "RFCs",
+      href: "/docs/rfcs",
+      description: "Design proposals for runtime adapters and extensions around SCB v0.1",
     },
   ],
 } satisfies GeistdocsAgentReadinessConfig;

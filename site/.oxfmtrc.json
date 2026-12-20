@@ -5,6 +5,7 @@
     ".next/**",
     ".source/**",
     ".vercel/**",
+    "content/docs/rfcs/**",
     "coverage/**",
     "dist/**",
     "out/**",

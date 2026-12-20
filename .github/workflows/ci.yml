@@ -70,6 +70,16 @@ jobs:
         working-directory: packages/vercel-sandbox-adapter
         run: node --test test/*.test.mjs
 
+      - name: Typecheck & test RFC sync script
+        working-directory: .
+        run: |
+          ./site/node_modules/.bin/tsc -p scripts/tsconfig.json --noEmit
+          node --test scripts/sync-rfcs.test.ts
+
+      - name: Check RFC site sync
+        working-directory: .
+        run: node scripts/sync-rfcs.ts --check
+
       - name: Format check
         run: pnpm format:check
 

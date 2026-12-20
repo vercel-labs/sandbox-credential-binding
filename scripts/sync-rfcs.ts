@@ -28,7 +28,9 @@ export interface ParsedRfc {
   number: string;
   title: string;
   shortTitle: string;
+  navTitle: string;
   description: string;
+  cardSummary: string;
   date: string;
   stageNumber?: number;
   stageLabel: string;
@@ -44,6 +46,14 @@ const REPO_ROOT = path.resolve(path.dirname(SCRIPT_PATH), "..");
 const RFCS_DIR = path.join(REPO_ROOT, "rfcs");
 const OUT_DIR = path.join(REPO_ROOT, "site", "content", "docs", "rfcs");
 const REPO_WEB = "https://github.com/vercel-labs/sandbox-credential-binding";
+
+const STAGE_DOT_CLASS: Record<number, string> = {
+  0: "bg-gray-600",
+  1: "bg-amber-600 dark:bg-amber-400",
+  2: "bg-blue-600 dark:bg-blue-400",
+  3: "bg-teal-600 dark:bg-teal-400",
+  4: "bg-green-600 dark:bg-green-400",
+};
 
 export function stripInlineMarkdown(text: string): string {
   return text
@@ -119,11 +129,15 @@ function escapePlainMdxText(text: string): string {
     .replace(/\}/g, "\\}");
 }
 
+const CONFORMANCE_ID_RE = /^`(SCB-(?:0[1-9]|1[0-9]|2[01]))`$/;
+
 /**
- * Transform a non-code line of Markdown so links point to site/GitHub URLs
+ * Transform a non-code line of Markdown so links point to site/GitHub URLs,
+ * standalone conformance IDs (`SCB-01`–`SCB-21`) link to `/docs/conformance`,
  * and bare JSX-like angle brackets or braces outside inline code cannot break MDX.
  */
 export function transformMarkdownLine(line: string): string {
+  const isHeading = /^\s*#{1,6}\s/.test(line);
   const tokenRe = /\[((?:``[^`]+``|`[^`]+`|[^\]])+)\]\(([^)]+)\)|(``[^`]+``|`[^`]+`)/g;
   let out = "";
   let lastIndex = 0;
@@ -144,7 +158,13 @@ export function transformMarkdownLine(line: string): string {
         .join("");
       out += `[${safeLabel}](${href})`;
     } else if (match[3] !== undefined) {
-      out += match[3];
+      const codeToken = match[3];
+      const scbMatch = !isHeading ? codeToken.match(CONFORMANCE_ID_RE) : null;
+      if (scbMatch?.[1]) {
+        out += `[${codeToken}](/docs/conformance#${scbMatch[1]})`;
+      } else {
+        out += codeToken;
+      }
     }
 
     lastIndex = tokenRe.lastIndex;
@@ -233,6 +253,58 @@ export function extractDescription(body: string): string {
   return `${first.slice(0, 277).replace(/\s+\S*$/, "")}...`;
 }
 
+function summarizeForCard(description: string, maxChars = 215): string {
+  // Strip parenthetical asides first so cards read as complete, scannable sentences
+  const cleaned = description
+    .replace(/\s*\([^)]*\)/g, "")
+    .replace(/\s+([,.;:])/g, "$1")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  const firstSentence = cleaned.match(/^.+?\.(?:\s|$)/);
+  if (
+    firstSentence?.[0] &&
+    firstSentence[0].trim().length >= 80 &&
+    firstSentence[0].trim().length <= maxChars
+  ) {
+    return firstSentence[0].trim();
+  }
+  const cut = cleaned
+    .slice(0, maxChars - 1)
+    .replace(/\s+\S*$/, "")
+    .replace(/\s+(?:and|or|to|for|with|of|in|on|that|which|the|a|an|needs?)$/i, "");
+  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+}
+
+function deriveNavTitle(number: string, shortTitle: string, slug: string): string {
+  const stripped = shortTitle.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+  const fullCandidate = `RFC ${number}: ${stripped}`;
+  if (fullCandidate.length <= 30) {
+    return fullCandidate;
+  }
+
+  // Build a concise label from the slug tokens so sidebar items never truncate mid-word
+  const rawTokens = slug.replace(/^\d{4}-/, "").split("-").filter(Boolean);
+  const titleWords = new Map(
+    stripped
+      .split(/\s+/)
+      .map((w) => [w.toLowerCase().replace(/[^a-z0-9]/g, ""), w.replace(/[^A-Za-z0-9.-]/g, "")]),
+  );
+
+  const formatTokens = (tokens: readonly string[]): string =>
+    tokens
+      .map((t) => titleWords.get(t.toLowerCase()) ?? `${t.slice(0, 1).toUpperCase()}${t.slice(1)}`)
+      .join(" ");
+
+  const slugCandidate = `RFC ${number}: ${formatTokens(rawTokens)}`;
+  if (slugCandidate.length <= 31) {
+    return slugCandidate;
+  }
+
+  const withoutPrefix = rawTokens[0] === "vercel" ? rawTokens.slice(1) : rawTokens;
+  return `RFC ${number}: ${formatTokens(withoutPrefix)}`;
+}
+
 export function parseRfcContent(filename: string, rawInput: string): ParsedRfc {
   const slug = filename.replace(/\.md$/, "");
   const numMatch = slug.match(/^(\d{4})-/);
@@ -269,6 +341,7 @@ export function parseRfcContent(filename: string, rawInput: string): ParsedRfc {
 
   let statusRaw = "Draft";
   let date = "";
+  let explicitNavTitle = "";
   const fields: RfcMetaField[] = [];
 
   for (const mLine of metaLines) {
@@ -278,6 +351,10 @@ export function parseRfcContent(filename: string, rawInput: string): ParsedRfc {
     const value = m[2].trim();
     if (label.toLowerCase() === "status") {
       statusRaw = stripInlineMarkdown(value);
+      continue;
+    }
+    if (label.toLowerCase() === "nav title") {
+      explicitNavTitle = stripInlineMarkdown(value);
       continue;
     }
     if (label.toLowerCase() === "date") {
@@ -298,6 +375,8 @@ export function parseRfcContent(filename: string, rawInput: string): ParsedRfc {
 
   const rawBody = lines.slice(bodyStartIdx).join("\n").trim();
   const description = extractDescription(rawBody);
+  const cardSummary = summarizeForCard(description);
+  const navTitle = explicitNavTitle || deriveNavTitle(number, shortTitle, slug);
   const mdxBody = transformBodyForMdx(rawBody);
 
   return {
@@ -306,7 +385,9 @@ export function parseRfcContent(filename: string, rawInput: string): ParsedRfc {
     number,
     title,
     shortTitle,
+    navTitle,
     description,
+    cardSummary,
     date,
     stageNumber,
     stageLabel,
@@ -342,6 +423,7 @@ export function renderRfcMdx(rfc: ParsedRfc): string {
   return [
     "---",
     `title: ${yamlString(rfc.title)}`,
+    `navTitle: ${yamlString(rfc.navTitle)}`,
     `description: ${yamlString(rfc.description)}`,
     "---",
     "",
@@ -360,10 +442,16 @@ export function renderIndexMdx(rfcs: readonly ParsedRfc[]): string {
   const cards = rfcs
     .map((rfc) => {
       const cardMeta = [rfc.stageLabel, rfc.date].filter(Boolean).join(" · ");
+      const dotClass =
+        (rfc.stageNumber !== undefined ? STAGE_DOT_CLASS[rfc.stageNumber] : undefined) ??
+        "bg-gray-700";
       return [
         `  <Card title=${JSON.stringify(`RFC ${rfc.number}: ${rfc.shortTitle}`)} href=${JSON.stringify(`/docs/rfcs/${rfc.slug}`)}>`,
-        `    <span className="mb-1.5 block font-mono text-xs text-gray-900">{${JSON.stringify(cardMeta)}}</span>`,
-        `    {${JSON.stringify(rfc.description)}}`,
+        `    <span className="mb-2 inline-flex items-center gap-1.5 font-mono text-xs text-gray-900">`,
+        `      <span aria-hidden="true" className=${JSON.stringify(`size-1.5 rounded-full ${dotClass}`)} />`,
+        `      {${JSON.stringify(cardMeta)}}`,
+        `    </span>`,
+        `    <span className="block">{${JSON.stringify(rfc.cardSummary)}}</span>`,
         "  </Card>",
       ].join("\n");
     })
@@ -377,7 +465,7 @@ export function renderIndexMdx(rfcs: readonly ParsedRfc[]): string {
     "",
     "{/* Generated from rfcs/ by scripts/sync-rfcs.ts. Edit rfcs/*.md instead. */}",
     "",
-    "Design proposals for extensions, adapters, and companion mechanisms built around the [SCB v0.1 specification](/docs/spec-v0.1). Canonical Markdown sources live in [`rfcs/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/rfcs).",
+    "Canonical Markdown sources live in [`rfcs/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/rfcs) and accompany the [SCB v0.1 specification](/docs/spec-v0.1).",
     "",
     "## Proposals",
     "",
@@ -475,7 +563,7 @@ function main(): void {
 
   console.log(`Synced ${rfcs.length} RFC page(s) to site/content/docs/rfcs/:`);
   for (const rfc of rfcs) {
-    console.log(`  - /docs/rfcs/${rfc.slug} (${rfc.stageLabel})`);
+    console.log(`  - /docs/rfcs/${rfc.slug} (${rfc.stageLabel}) [nav: ${rfc.navTitle}]`);
   }
 }
 

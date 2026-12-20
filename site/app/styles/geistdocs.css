@@ -39,6 +39,25 @@
   #nd-page > .text-gray-900:first-child {
     @apply hidden;
   }
+
+  /* Reserve clearance for the sticky mobile TOC trigger and scale long H1s
+     down so multi-word titles never collide with the icon button. */
+  #nd-page h1:not(:where(.prose *)) {
+    padding-right: 2.75rem;
+    font-size: 1.875rem;
+    line-height: 2.25rem;
+  }
+}
+
+/* RFC pages lead directly with <RfcHeader /> and Section 1, so hide the
+   duplicated deck paragraph while keeping frontmatter description for OG cards,
+   search, llms.txt, and the /docs/rfcs index. */
+#nd-page:has([data-rfc-header]) [data-geistdocs-article="description"] {
+  display: none;
+}
+
+#nd-page:has([data-rfc-header]) [data-geistdocs-article="description"] + div {
+  margin-top: 0.75rem;
 }
 
 /* TOC and footer links use gray-1000 */
@@ -48,7 +67,7 @@
 
 #nd-toc a {
   @apply text-gray-900 hover:text-gray-1000;
-  text-wrap: balance;
+  text-wrap: pretty;
 }
 
 #nd-toc a[data-active="true"] {
@@ -89,17 +108,70 @@ th code {
   overflow-wrap: break-word;
 }
 
+th code {
+  font-size: 0.875em;
+}
+
 /* Keep linked short code pills (like SCB-10) atomic even inside tables */
 td a > code,
 th a > code {
   white-space: nowrap;
 }
 
-/* RFC prose contains long API signatures, paths, and JSON snippets inline;
-   allow wrapping so they never overflow the reading column or mobile viewport. */
-article:has([data-rfc-header]) :not(pre) > code {
+/* RFC prose contains long inline API signatures and JSON snippets; allow
+   natural wrapping inside prose while preserving table min-content column
+   widths (never use overflow-wrap: anywhere inside tables). */
+article:has([data-rfc-header]) :not(pre, td, th, a) > code {
   white-space: normal;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+article:has([data-rfc-header]) th code {
+  white-space: nowrap;
+}
+
+article:has([data-rfc-header]) td code {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+article:has([data-rfc-header]) td a > code,
+article:has([data-rfc-header]) th a > code {
+  white-space: nowrap;
+}
+
+/* Dense 5+-column technical tables: tighten cell padding & code scale so
+   trailing explanation columns stay readable without desktop clipping. */
+article:has([data-rfc-header]) table:has(thead th:nth-child(5)) {
+  font-size: 0.8125rem;
+}
+
+article:has([data-rfc-header]) table:has(thead th:nth-child(5)) :is(th, td) {
+  padding-inline: 0.45em;
+}
+
+article:has([data-rfc-header]) table:has(thead th:nth-child(5)) :is(th, td) code {
+  font-size: 0.75rem;
+}
+
+/* Suppress link underlines slicing across pure code-pill links (such as
+   auto-linked SCB-01..SCB-21 conformance pills and repo directory pills) and
+   highlight the pill border/surface on hover instead. */
+article a:has(> code:only-child) {
+  text-decoration: none;
+}
+
+article a:has(> code:only-child) > code {
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease;
+}
+
+article a:has(> code:only-child):hover > code {
+  border-color: var(--ds-gray-alpha-600);
+  background-color: var(--ds-gray-alpha-200);
 }
 
 .scb-no-scrollbar {

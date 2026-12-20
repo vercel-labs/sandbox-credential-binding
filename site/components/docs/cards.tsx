@@ -22,9 +22,9 @@ export const Card = ({
     href={href}
     prefetch={true}
   >
-    <span className="flex items-center justify-between gap-3 text-sm font-semibold text-gray-1000">
+    <span className="flex items-start justify-between gap-3 text-sm font-semibold text-gray-1000">
       {title}
-      <ArrowRight className="size-4 shrink-0 text-gray-900 transition-transform group-hover:translate-x-0.5 group-hover:text-gray-1000" />
+      <ArrowRight className="mt-0.5 size-4 shrink-0 text-gray-900 transition-transform group-hover:translate-x-0.5 group-hover:text-gray-1000" />
     </span>
     <span className="mt-1.5 text-pretty text-sm leading-5 text-gray-900">{children}</span>
   </Link>

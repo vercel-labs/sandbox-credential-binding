@@ -11,6 +11,8 @@
     "adoption",
     "conformance",
     "---Specification---",
-    "spec-v0.1"
+    "spec-v0.1",
+    "---Design Proposals---",
+    "...rfcs"
   ]
 }

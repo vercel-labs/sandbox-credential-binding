@@ -70,6 +70,10 @@ jobs:
         working-directory: packages/vercel-sandbox-adapter
         run: node --test test/*.test.mjs
 
+      - name: Check RFC site sync
+        working-directory: .
+        run: node scripts/sync-rfcs.mjs --check
+
       - name: Format check
         run: pnpm format:check
 

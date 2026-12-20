@@ -5,6 +5,7 @@ import { Figure } from "@/components/docs/figure";
 import { ConformanceExplorer } from "@/components/scb/conformance-explorer";
 import { GrantLifecycleDiagram } from "@/components/scb/grant-lifecycle-diagram";
 import { ProblemDiagram } from "@/components/scb/problem-diagram";
+import { RfcHeader } from "@/components/scb/rfc-header";
 import { RuntimeTopologiesDiagram } from "@/components/scb/runtime-topologies-diagram";
 import { SelectiveTlsDiagram } from "@/components/scb/selective-tls-diagram";
 import { StackCutaway } from "@/components/scb/stack-cutaway";
@@ -19,6 +20,7 @@ export const getMDXComponents = (components?: MDXComponents): MDXComponents =>
     Figure,
     GrantLifecycleDiagram,
     ProblemDiagram,
+    RfcHeader,
     RuntimeTopologiesDiagram,
     SelectiveTlsDiagram,
     StackCutaway,

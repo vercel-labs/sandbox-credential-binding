@@ -1,0 +1,9 @@
+{
+  "title": "RFCs",
+  "defaultOpen": true,
+  "pages": [
+    "index",
+    "0001-vercel-sandbox-lowering",
+    "0002-vercel-sandbox-forward-proxy"
+  ]
+}

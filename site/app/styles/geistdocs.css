@@ -95,6 +95,13 @@ th a > code {
   white-space: nowrap;
 }
 
+/* RFC prose contains long API signatures, paths, and JSON snippets inline;
+   allow wrapping so they never overflow the reading column or mobile viewport. */
+article:has([data-rfc-header]) :not(pre) > code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .scb-no-scrollbar {
   scrollbar-width: none;
   -ms-overflow-style: none;

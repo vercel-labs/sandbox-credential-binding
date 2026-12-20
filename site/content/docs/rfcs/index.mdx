@@ -1,0 +1,31 @@
+---
+title: "RFCs"
+description: "Design proposals for extensions, runtime adapters, and companion mechanisms built around the SCB v0.1 specification."
+---
+
+{/* Generated from rfcs/ by scripts/sync-rfcs.mjs. Edit rfcs/*.md instead. */}
+
+Design proposals for extensions, adapters, and companion mechanisms built around the [SCB v0.1 specification](/docs/spec-v0.1). Canonical Markdown sources live in [`rfcs/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/rfcs).
+
+## Proposals
+
+<Cards>
+  <Card title="RFC 0001: Lowering SCB v0.1 Grants to Vercel Sandbox NetworkPolicy" href="/docs/rfcs/0001-vercel-sandbox-lowering">
+    <span className="mb-1.5 block font-mono text-xs text-gray-900">Stage 2 · Draft Design · 2026-12-09</span>
+    A control plane running sandboxes across both local microVMs (such as guest-sandbox-scb, which implements scb.core natively) and hosted Vercel Sandboxes needs to describe credential access once using SCB v0.1 Profiles and Resolved Proxy Grants.
+  </Card>
+  <Card title="RFC 0002: Session-Scoped forwardURL Proxy for Vercel Sandbox (Tier 2 scb.core)" href="/docs/rfcs/0002-vercel-sandbox-forward-proxy">
+    <span className="mb-1.5 block font-mono text-xs text-gray-900">Stage 1 · Proposal · 2026-12-19</span>
+    This RFC proposes a concrete Tier 2 integration for Vercel Sandbox built on forwardURL and verified sandbox OIDC tokens, closing the conformance and secret-residency gaps that Tier 1 (NetworkPolicy lowering in RFC 0001) cannot enforce safely.
+  </Card>
+</Cards>
+
+## Stages
+
+| Stage | Label | Meaning |
+| --- | --- | --- |
+| Stage 0 | Idea | Rough sketch or problem note; not yet a concrete proposal. |
+| Stage 1 | Proposal | Problem and proposed direction are framed clearly enough to evaluate. |
+| Stage 2 | Draft Design | Detailed design with enough implementation or experimental evidence to harden. |
+| Stage 3 | Implemented, in Reconciliation | Shipped and reconciled against live runtime behavior and real users. |
+| Stage 4 | Settled | Stable contract backed by operational experience. |

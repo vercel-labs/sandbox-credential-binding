@@ -17,6 +17,7 @@ import {
   openSessionState,
   sealSessionState,
 } from "../src/proxy/index.ts";
+import { shouldStreamUpstreamRequestBody } from "../src/proxy/upstream.ts";
 
 const FORWARD_URL = "https://scb-proxy.example.com/v1/egress";
 const TEAM_ID = "team_test_001";
@@ -742,20 +743,113 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     }
   });
 
-  it("blocks private/loopback upstream DNS resolution with 403 scb_upstream_blocked by default", async () => {
+  it("blocks private/loopback upstream DNS resolution and literal IPv4/IPv6 addresses by default", async () => {
     const transport = createNodeHttpsUpstreamTransport();
-    await assert.rejects(
-      () =>
-        transport({
-          method: "GET",
-          host: "localhost",
-          port: 443,
-          path: "/v1/secret",
-          headers: [],
-          body: Readable.from([]),
-        }),
-      (err) => err instanceof UpstreamSsrfBlockedError,
+    for (const host of ["localhost", "127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "[::1]"]) {
+      await assert.rejects(
+        () =>
+          transport({
+            method: "GET",
+            host,
+            port: 443,
+            path: "/v1/secret",
+            headers: [],
+            body: Readable.from([]),
+          }),
+        (err) => err instanceof UpstreamSsrfBlockedError,
+        `expected ${host} to fail closed with UpstreamSsrfBlockedError`,
+      );
+    }
+  });
+
+  it("streams GET request bodies when Content-Length > 0 or Transfer-Encoding is present", () => {
+    assert.equal(shouldStreamUpstreamRequestBody("HEAD", [["Content-Length", "12"]]), false);
+    assert.equal(shouldStreamUpstreamRequestBody("GET", []), false);
+    assert.equal(shouldStreamUpstreamRequestBody("GET", [["Content-Length", "0"]]), false);
+    assert.equal(shouldStreamUpstreamRequestBody("GET", [["Content-Length", "12"]]), true);
+    assert.equal(
+      shouldStreamUpstreamRequestBody("GET", [["Transfer-Encoding", "chunked"]]),
+      true,
     );
+    assert.equal(shouldStreamUpstreamRequestBody("POST", []), true);
+  });
+
+  it("handles mid-stream upstream response errors after headers without crashing the process", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_stream_err")]);
+
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamTransport: async () => {
+        let pushed = false;
+        const body = new Readable({
+          read() {
+            if (pushed) return;
+            pushed = true;
+            this.push("partial-chunk");
+            setImmediate(() => this.destroy(new Error("simulated upstream reset")));
+          },
+        });
+        return {
+          status: 200,
+          headers: [["content-type", "text/plain"]],
+          body,
+        };
+      },
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    try {
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      await new Promise((resolve) => sock.once("connect", resolve));
+      const chunks = [];
+      sock.on("data", (chunk) => chunks.push(chunk));
+      const closed = new Promise((resolve) => sock.once("close", resolve));
+      sock.write(
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/stream",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      await closed;
+      const received = Buffer.concat(chunks).toString("utf8");
+      assert.match(received, /^HTTP\/1\.1 200 /);
+      assert.ok(
+        !received.endsWith("0\r\n\r\n"),
+        "aborted upstream stream must not terminate cleanly with final chunk",
+      );
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });
 
@@ -890,5 +984,40 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
     );
     assert.equal(ptRes.status, 200);
     assert.equal(seenUpstream[1].auth, null);
+
+    // Strips Content-Encoding and Content-Length when upstream response carries Content-Encoding.
+    const compressedHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () =>
+        new Response("decompressed-payload", {
+          status: 200,
+          headers: {
+            "content-type": "text/plain",
+            "content-encoding": "gzip",
+            "content-length": "999",
+          },
+        }),
+    });
+    const compRes = await compressedHandler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/compressed",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(compRes.status, 200);
+    assert.equal(compRes.headers.get("content-encoding"), null);
+    assert.equal(compRes.headers.get("content-length"), null);
+    assert.equal(await compRes.text(), "decompressed-payload");
   });
 });

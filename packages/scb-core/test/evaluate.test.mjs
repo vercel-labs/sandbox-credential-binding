@@ -415,7 +415,61 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
     assert.equal(res.status, 400);
   });
 
-  it("validates §7.2 in-place refresh no-widening and placeholder immutability", () => {
+  it("substitutes both username and password when Basic auth carries placeholders in both fields", () => {
+    const grant = {
+      spec_version: "0.1",
+      grant_id: "gr-basic-both",
+      expires_at: expiresAt,
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "basic-both-api",
+        credentials: [
+          {
+            id: "user",
+            placements: [{ kind: "authorization_basic_username" }],
+          },
+          {
+            id: "pass",
+            placements: [{ kind: "authorization_basic_password" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        user: {
+          placeholder: "scb_ph_v1_basicUserPlaceholder00001",
+          secret: { kind: "inline", value: "real_basic_user" },
+        },
+        pass: {
+          placeholder: "scb_ph_v1_basicPassPlaceholder00002",
+          secret: { kind: "inline", value: "real_basic_pass:with:colon" },
+        },
+      },
+    };
+    const rawCreds = Buffer.from(
+      "scb_ph_v1_basicUserPlaceholder00001:scb_ph_v1_basicPassPlaceholder00002",
+    ).toString("base64");
+    const res = evaluateScbHttpRequest(
+      {
+        method: "GET",
+        scheme: "https",
+        host: "api.example.test",
+        sni: "api.example.test",
+        rawPath: "/v1/me",
+        rawHeaders: [["Authorization", `Basic ${rawCreds}`]],
+      },
+      { grants: [grant] },
+      { nowMs },
+    );
+    assert.equal(res.action, "forward");
+    const expected = Buffer.from(
+      "real_basic_user:real_basic_pass:with:colon",
+    ).toString("base64");
+    assert.equal(getHeaderMap(res.headers).get("authorization"), `Basic ${expected}`);
+  });
+
+  it("validates §7.2 in-place refresh no-widening for endpoints, L7 rules, placements, and placeholder immutability", () => {
     const base = {
       spec_version: "0.1",
       grant_id: "gr-1",
@@ -430,26 +484,69 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
             placements: [{ kind: "authorization", scheme: "bearer" }],
           },
         ],
-        endpoints: [{ host: "api.example.test", port: 443 }],
+        endpoints: [
+          {
+            host: "api.example.test",
+            port: 443,
+            rules: [
+              { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+              { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+            ],
+          },
+        ],
       },
       bindings: {
         token: {
           placeholder: "scb_ph_v1_refreshImmutableToken01",
-          secret: { kind: "inline", value: "v1" },
+          secret: { kind: "inline", value: "real-secret-alpha" },
         },
       },
     };
-    const widened = structuredClone(base);
-    widened.profile.endpoints = [{ host: "*.example.test", port: 443 }];
-    assert.equal(validateScbInPlaceRefresh(base, widened).ok, false);
+
+    const widenedHost = structuredClone(base);
+    widenedHost.profile.endpoints[0].host = "*.example.test";
+    assert.equal(validateScbInPlaceRefresh(base, widenedHost).ok, false);
+
+    const removedDeny = structuredClone(base);
+    removedDeny.profile.endpoints[0].rules = [
+      { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+    ];
+    assert.equal(validateScbInPlaceRefresh(base, removedDeny).ok, false);
+
+    const removedAllRules = structuredClone(base);
+    delete removedAllRules.profile.endpoints[0].rules;
+    assert.equal(validateScbInPlaceRefresh(base, removedAllRules).ok, false);
+
+    const widenedAllow = structuredClone(base);
+    widenedAllow.profile.endpoints[0].rules = [
+      { action: "allow", methods: ["GET", "POST"], paths: ["/v1/**"] },
+      { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+    ];
+    assert.equal(validateScbInPlaceRefresh(base, widenedAllow).ok, false);
+
+    const addedPlacement = structuredClone(base);
+    addedPlacement.profile.credentials[0].placements.push({
+      kind: "header",
+      name: "X-API-Key",
+    });
+    assert.equal(validateScbInPlaceRefresh(base, addedPlacement).ok, false);
 
     const changedPh = structuredClone(base);
     changedPh.bindings.token.placeholder = "scb_ph_v1_refreshDifferentToken02";
     assert.equal(validateScbInPlaceRefresh(base, changedPh).ok, false);
 
+    // Same rules or adding an extra deny rule is allowed.
     const rotated = structuredClone(base);
-    rotated.bindings.token.secret.value = "v2";
+    rotated.bindings.token.secret.value = "real-secret-beta";
     assert.equal(validateScbInPlaceRefresh(base, rotated).ok, true);
+
+    const narrowedWithExtraDeny = structuredClone(rotated);
+    narrowedWithExtraDeny.profile.endpoints[0].rules.push({
+      action: "deny",
+      methods: ["GET"],
+      paths: ["/v1/secrets/**"],
+    });
+    assert.equal(validateScbInPlaceRefresh(base, narrowedWithExtraDeny).ok, true);
   });
 
   it("canonicalizeRequestPath handles valid paths and rejects malformed ones", () => {

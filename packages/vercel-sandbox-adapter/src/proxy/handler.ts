@@ -345,6 +345,16 @@ export function createVercelSandboxNodeHandler(
         }
       }
       res.writeHead(upstream.status, outHeaderDict);
+      upstream.body.on("error", () => {
+        if (!res.destroyed) {
+          res.destroy();
+        }
+      });
+      res.on("close", () => {
+        if (!upstream.body.destroyed && !upstream.body.readableEnded) {
+          upstream.body.destroy();
+        }
+      });
       upstream.body.pipe(res);
     } catch (err) {
       if (err instanceof UpstreamSsrfBlockedError) {
@@ -424,10 +434,19 @@ export function createVercelSandboxFetchHandler(
         ...(hasBody ? { body: req.body, duplex: "half" } : {}),
       };
       const upstreamRes = await upstreamFetch(upstreamUrl, init);
+      const respHeaders = new Headers(upstreamRes.headers);
+      // Fetch transparently decompresses upstream response streams (gzip/br/deflate/zstd),
+      // so retaining original Content-Encoding / Content-Length breaks downstream decoding.
+      if (respHeaders.has("content-encoding")) {
+        respHeaders.delete("content-encoding");
+        respHeaders.delete("content-length");
+      }
+      respHeaders.delete("transfer-encoding");
+      respHeaders.delete("connection");
       return new Response(upstreamRes.body, {
         status: upstreamRes.status,
         statusText: upstreamRes.statusText,
-        headers: upstreamRes.headers,
+        headers: respHeaders,
       });
     } catch {
       return new Response(JSON.stringify({ error: "scb_upstream_error" }), {

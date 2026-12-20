@@ -953,6 +953,10 @@ export function evaluateScbHttpRequest(
 
   // Step 3: Match known placeholders across ALL extracted candidates (§6.5 Step 3).
   const scheduledHeaderSubs = new Map<number, ScheduledHeaderSub>();
+  const scheduledBasicSubs = new Map<
+    number,
+    { headerName: string; user: string; pass: string }
+  >();
   const scheduledQuerySubs = new Map<number, ScheduledQuerySub>();
   const matchedGrantIds = new Set<string>();
 
@@ -1062,22 +1066,46 @@ export function evaluateScbHttpRequest(
         });
         break;
       case "authorization_basic_password": {
-        const combined = `${candidate.otherPart}:${owner.secretValue}`;
-        const reencoded = encodeBase64Bytes(textEncoder.encode(combined));
+        let basic = scheduledBasicSubs.get(candidate.headerIndex);
+        if (!basic) {
+          basic = {
+            headerName: request.rawHeaders[candidate.headerIndex]![0],
+            user: candidate.otherPart,
+            pass: owner.secretValue,
+          };
+          scheduledBasicSubs.set(candidate.headerIndex, basic);
+        } else {
+          basic.pass = owner.secretValue;
+        }
+        const reencoded = encodeBase64Bytes(
+          textEncoder.encode(`${basic.user}:${basic.pass}`),
+        );
         scheduledHeaderSubs.set(candidate.headerIndex, {
           headerIndex: candidate.headerIndex,
-          headerName: request.rawHeaders[candidate.headerIndex]![0],
+          headerName: basic.headerName,
           newValue: `Basic ${reencoded}`,
           grantId: owner.grant.grant_id,
         });
         break;
       }
       case "authorization_basic_username": {
-        const combined = `${owner.secretValue}:${candidate.otherPart}`;
-        const reencoded = encodeBase64Bytes(textEncoder.encode(combined));
+        let basic = scheduledBasicSubs.get(candidate.headerIndex);
+        if (!basic) {
+          basic = {
+            headerName: request.rawHeaders[candidate.headerIndex]![0],
+            user: owner.secretValue,
+            pass: candidate.otherPart,
+          };
+          scheduledBasicSubs.set(candidate.headerIndex, basic);
+        } else {
+          basic.user = owner.secretValue;
+        }
+        const reencoded = encodeBase64Bytes(
+          textEncoder.encode(`${basic.user}:${basic.pass}`),
+        );
         scheduledHeaderSubs.set(candidate.headerIndex, {
           headerIndex: candidate.headerIndex,
-          headerName: request.rawHeaders[candidate.headerIndex]![0],
+          headerName: basic.headerName,
           newValue: `Basic ${reencoded}`,
           grantId: owner.grant.grant_id,
         });
@@ -1270,12 +1298,112 @@ export function evaluateScbHttpRequest(
   };
 }
 
+function canonicalizeRuleKey(rule: ScbHttpRule): string {
+  const action = rule.action ?? "allow";
+  const methods =
+    rule.methods && rule.methods.length > 0
+      ? [...new Set(rule.methods)].sort()
+      : null;
+  const paths =
+    rule.paths && rule.paths.length > 0
+      ? [...new Set(rule.paths)].sort()
+      : ["/**"];
+  return JSON.stringify({ action, methods, paths });
+}
+
+function rulesDoNotWiden(
+  oldRules: readonly ScbHttpRule[] | undefined,
+  nextRules: readonly ScbHttpRule[] | undefined,
+): boolean {
+  const prev = oldRules ?? [];
+  const next = nextRules ?? [];
+  // Unrestricted original endpoint allows any narrowing rule set on refresh.
+  if (prev.length === 0) {
+    return true;
+  }
+  // Removing all rules on a previously restricted endpoint widens access.
+  if (next.length === 0) {
+    return false;
+  }
+
+  const prevAllows = new Set(
+    prev
+      .filter((r) => (r.action ?? "allow") === "allow")
+      .map(canonicalizeRuleKey),
+  );
+  const nextAllows = new Set(
+    next
+      .filter((r) => (r.action ?? "allow") === "allow")
+      .map(canonicalizeRuleKey),
+  );
+  const prevDenies = new Set(
+    prev.filter((r) => r.action === "deny").map(canonicalizeRuleKey),
+  );
+  const nextDenies = new Set(
+    next.filter((r) => r.action === "deny").map(canonicalizeRuleKey),
+  );
+
+  // Every original deny rule must remain present (adding extra denies is allowed).
+  for (const denyKey of prevDenies) {
+    if (!nextDenies.has(denyKey)) {
+      return false;
+    }
+  }
+
+  // If original had explicit allow rules, refreshed allow rules must be a
+  // non-empty subset of the original allow rules (no new or widened allow rules,
+  // and cannot drop all allow rules to revert to allow-by-default).
+  if (prevAllows.size > 0) {
+    if (nextAllows.size === 0) {
+      return false;
+    }
+    for (const allowKey of nextAllows) {
+      if (!prevAllows.has(allowKey)) {
+        return false;
+      }
+    }
+  }
+
+  return true;
+}
+
+function endpointAuthorizedCredentialIds(
+  ep: ScbEndpointDeclaration,
+  grant: ScbGrant,
+): Set<string> {
+  if (ep.credentials !== undefined) {
+    return new Set(ep.credentials);
+  }
+  return new Set(grant.profile.credentials.map((c) => c.id));
+}
+
+function placementCanonicalKey(p: ScbPlacement): string {
+  switch (p.kind) {
+    case "authorization":
+      return `authorization:${p.scheme.toLowerCase()}`;
+    case "authorization_basic_password":
+      return "authorization_basic_password";
+    case "authorization_basic_username":
+      return "authorization_basic_username";
+    case "header":
+      return `header:${p.name.toLowerCase()}:${p.prefix ?? ""}`;
+    case "query":
+      return `query:${p.param}`;
+    case "path_template":
+      return `path_template:${p.pattern}`;
+    case "aws_sigv4":
+      return `aws_sigv4:${p.service}:${p.region}`;
+  }
+}
+
 /**
  * Checks SCB v0.1 §7.2 in-place refresh invariants when replacing an existing
  * active grant with a new version sharing the same `grant_id`:
  * - Mode and all bound placeholders MUST remain identical.
- * - Endpoints MUST NOT widen (every refreshed endpoint must be covered by an
- *   existing endpoint on the same port and host coverage).
+ * - Credential placements MUST NOT widen.
+ * - Endpoints, authorized credentials per endpoint, and L7 rules MUST NOT widen
+ *   (every refreshed endpoint must be covered by an existing endpoint on the
+ *   same port with non-widening host pattern, credential subset, and L7 rules).
  */
 export function validateScbInPlaceRefresh(
   existing: ScbGrant,
@@ -1317,16 +1445,47 @@ export function validateScbInPlaceRefresh(
     }
   }
 
+  // Placements on any credential must not widen during refresh.
+  const oldCredById = new Map(existing.profile.credentials.map((c) => [c.id, c]));
+  for (const nextCred of next.profile.credentials) {
+    const oldCred = oldCredById.get(nextCred.id);
+    if (!oldCred) {
+      reasons.push(
+        `in-place refresh cannot add credential "${nextCred.id}" (§7.2)`,
+      );
+      continue;
+    }
+    const oldPlacements = new Set(oldCred.placements.map(placementCanonicalKey));
+    for (const p of nextCred.placements) {
+      if (!oldPlacements.has(placementCanonicalKey(p))) {
+        reasons.push(
+          `in-place refresh cannot add placement "${p.kind}" to credential "${nextCred.id}" (§7.2)`,
+        );
+      }
+    }
+  }
+
   for (const nextEp of next.profile.endpoints) {
     const nextPort = nextEp.port ?? 443;
-    const covered = existing.profile.endpoints.some(
-      (oldEp) =>
-        (oldEp.port ?? 443) === nextPort &&
-        hostPatternCovers(oldEp.host, nextEp.host),
-    );
+    const nextCreds = endpointAuthorizedCredentialIds(nextEp, next);
+    const covered = existing.profile.endpoints.some((oldEp) => {
+      if (
+        (oldEp.port ?? 443) !== nextPort ||
+        !hostPatternCovers(oldEp.host, nextEp.host)
+      ) {
+        return false;
+      }
+      const oldCreds = endpointAuthorizedCredentialIds(oldEp, existing);
+      for (const credId of nextCreds) {
+        if (!oldCreds.has(credId)) {
+          return false;
+        }
+      }
+      return rulesDoNotWiden(oldEp.rules, nextEp.rules);
+    });
     if (!covered) {
       reasons.push(
-        `in-place refresh cannot widen endpoint "${nextEp.host}:${nextPort}" beyond existing grant endpoints (§7.2)`,
+        `in-place refresh cannot widen endpoint "${nextEp.host}:${nextPort}", its authorized credentials, or its L7 rules beyond existing grant (§7.2)`,
       );
     }
   }

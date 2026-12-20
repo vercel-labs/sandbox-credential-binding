@@ -3,7 +3,7 @@
 
 import { lookup as dnsLookup } from "node:dns";
 import { request as httpsRequest } from "node:https";
-import { isIPv4, isIPv6 } from "node:net";
+import { isIP, isIPv4, isIPv6 } from "node:net";
 import { hostMatchesPattern } from "../../../scb-core/src/index.ts";
 import type { ScbRawHeader } from "../../../scb-core/src/types.ts";
 import type {
@@ -251,11 +251,54 @@ export class UpstreamSsrfBlockedError extends Error {
   }
 }
 
+function stripIpBrackets(host: string): string {
+  return host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+}
+
 function isPrivateHostAllowed(
   host: string,
   allowList: readonly string[],
 ): boolean {
-  return allowList.some((pattern) => hostMatchesPattern(host, pattern));
+  const unbracketed = stripIpBrackets(host).toLowerCase();
+  return allowList.some((pattern) => {
+    const patternUnbracketed = stripIpBrackets(pattern).toLowerCase();
+    return (
+      patternUnbracketed === unbracketed || hostMatchesPattern(host, pattern)
+    );
+  });
+}
+
+/**
+ * Determines whether the Node HTTPS upstream transport should stream the
+ * incoming request body to the upstream server. `HEAD` never carries a body;
+ * `GET` streams a body whenever `Content-Length > 0` or `Transfer-Encoding`
+ * is present so request framing and payload stay consistent.
+ */
+export function shouldStreamUpstreamRequestBody(
+  method: string,
+  headers: readonly ScbRawHeader[],
+): boolean {
+  const methodUpper = method.toUpperCase();
+  if (methodUpper === "HEAD") {
+    return false;
+  }
+  if (methodUpper !== "GET") {
+    return true;
+  }
+  let hasTransferEncoding = false;
+  let hasNonZeroContentLength = false;
+  for (const [name, value] of headers) {
+    const lower = name.toLowerCase();
+    if (lower === "transfer-encoding") {
+      hasTransferEncoding = true;
+    } else if (lower === "content-length") {
+      const parsed = Number(value.trim());
+      if (Number.isFinite(parsed) && parsed > 0) {
+        hasNonZeroContentLength = true;
+      }
+    }
+  }
+  return hasNonZeroContentLength || hasTransferEncoding;
 }
 
 function rawHeadersToNodeDict(
@@ -303,16 +346,31 @@ export function createNodeHttpsUpstreamTransport(options: {
   return (req: UpstreamNodeRequest): Promise<UpstreamNodeResponse> =>
     new Promise((resolve, reject) => {
       const privateAllowed = isPrivateHostAllowed(req.host, allowPrivate);
+
+      // Node skips custom `lookup` callbacks when `hostname` is a literal IP,
+      // so enforce the private-address guard directly before dialing.
+      const unbracketedHost = stripIpBrackets(req.host);
+      if (isIP(unbracketedHost) !== 0 && !privateAllowed && isBlockedUpstreamIp(unbracketedHost)) {
+        req.body.resume();
+        reject(
+          new UpstreamSsrfBlockedError(
+            `blocked upstream literal IP "${req.host}" in private/non-global range`,
+          ),
+        );
+        return;
+      }
+
       const outboundHeaders = scrubOutboundHeaders(req.headers, req.host, req.port);
+      const shouldStreamBody = shouldStreamUpstreamRequestBody(req.method, req.headers);
 
       const upstreamReq = httpsRequest(
         {
-          hostname: req.host,
+          hostname: unbracketedHost,
           port: req.port,
           path: req.path,
           method: req.method,
           headers: rawHeadersToNodeDict(outboundHeaders),
-          servername: req.host,
+          servername: isIP(unbracketedHost) === 0 ? req.host : undefined,
           timeout: timeoutMs,
           ...(options.rejectUnauthorized !== undefined
             ? { rejectUnauthorized: options.rejectUnauthorized }
@@ -370,8 +428,11 @@ export function createNodeHttpsUpstreamTransport(options: {
         reject(err);
       });
 
-      const methodUpper = req.method.toUpperCase();
-      if (methodUpper === "GET" || methodUpper === "HEAD") {
+      req.body.on("error", (err) => {
+        upstreamReq.destroy(err);
+      });
+
+      if (!shouldStreamBody) {
         // Consume any empty incoming stream cleanly and end without body.
         req.body.resume();
         upstreamReq.end();

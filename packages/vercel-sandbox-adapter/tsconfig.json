@@ -13,7 +13,8 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "skipLibCheck": true,
-    "types": []
+    "typeRoots": ["../../site/node_modules/@types"],
+    "types": ["node"]
   },
   "include": ["src/**/*.ts"]
 }

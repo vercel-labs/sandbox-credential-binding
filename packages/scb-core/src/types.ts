@@ -172,3 +172,66 @@ export type ValidateGrantBatchSuccess = {
 export type ValidateGrantBatchResult =
   | ValidateGrantBatchSuccess
   | ValidateGrantFailure;
+
+export type ScbHttpErrorCode =
+  | "scb_authority_mismatch"
+  | "scb_plaintext_refused"
+  | "scb_malformed_path"
+  | "scb_duplicate_slot"
+  | "scb_placeholder_misbound"
+  | "scb_endpoint_denied"
+  | "scb_grant_expired"
+  | "scb_grant_revoked"
+  | "scb_grant_conflict";
+
+export type ScbRawHeader = readonly [name: string, value: string];
+
+export type ScbSessionTombstone = {
+  readonly grantId: string;
+  readonly placeholders: readonly string[];
+  readonly reason: "expired" | "revoked";
+  readonly expiresAtMs?: number;
+};
+
+export type ScbEvalSessionState = {
+  readonly grants: readonly ScbGrant[];
+  readonly tombstones?: readonly ScbSessionTombstone[];
+};
+
+export type ScbHttpEvalRequest = {
+  readonly method: string;
+  readonly scheme: string;
+  readonly host: string;
+  /** Target transport port (defaults to 443 for https, 80 for http). */
+  readonly port?: number;
+  /** Optional TLS ClientHello SNI hostname for §6.2 authority reconciliation. */
+  readonly sni?: string;
+  /** Raw request-target path plus optional `?query` string before URL normalization. */
+  readonly rawPath: string;
+  readonly rawHeaders: readonly ScbRawHeader[];
+};
+
+export type ScbHttpEvalOptions = {
+  readonly nowMs?: number;
+  readonly capabilities?: readonly ScbCapability[];
+};
+
+export type ScbHttpEvalForwardDecision = {
+  readonly action: "forward";
+  readonly host: string;
+  readonly port: number;
+  readonly path: string;
+  readonly headers: readonly ScbRawHeader[];
+  readonly matchedGrantIds: readonly string[];
+};
+
+export type ScbHttpEvalRejectDecision = {
+  readonly action: "reject";
+  readonly status: 400 | 403;
+  readonly error: ScbHttpErrorCode;
+  readonly message: string;
+};
+
+export type ScbHttpEvalDecision =
+  | ScbHttpEvalForwardDecision
+  | ScbHttpEvalRejectDecision;

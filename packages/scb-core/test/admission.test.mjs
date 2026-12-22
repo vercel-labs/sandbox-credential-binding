@@ -372,6 +372,23 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
       },
     };
     assert.equal(validateScbGrant(distinctPorts).ok, true);
+
+    // Malformed non-array endpoint credentials returns scb_invalid_grant instead of throwing.
+    for (const badCreds of [null, "token", 42, {}]) {
+      const malformedCreds = {
+        ...structuredClone(injectOverlap),
+        grant_id: "gr-malformed-ep-creds",
+        profile: {
+          ...structuredClone(injectOverlap.profile),
+          endpoints: [
+            { host: "api.example.test", port: 443, credentials: badCreds },
+          ],
+        },
+      };
+      const malformedRes = validateScbGrant(malformedCreds);
+      assert.equal(malformedRes.ok, false);
+      assert.equal(malformedRes.error, "scb_invalid_grant");
+    }
   });
 
   it("mintScbPlaceholder generates valid CSPRNG placeholders matching default and custom prefixes", () => {

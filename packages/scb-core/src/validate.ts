@@ -781,11 +781,13 @@ function validateProfile(
         const epCreds =
           ep.credentials === undefined
             ? credIds
-            : new Set(
-                ep.credentials.filter(
-                  (cid) => typeof cid === "string" && credIds.has(cid),
-                ),
-              );
+            : Array.isArray(ep.credentials)
+              ? new Set(
+                  ep.credentials.filter(
+                    (cid) => typeof cid === "string" && credIds.has(cid),
+                  ),
+                )
+              : new Set<string>();
         for (const prev of parsedEndpoints) {
           if (prev.port !== port || !hostsOverlap(prev.host, ep.host)) {
             continue;

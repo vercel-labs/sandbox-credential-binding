@@ -335,7 +335,7 @@ describe("sealSessionState & openSessionState (AES-256-GCM AAD-bound)", () => {
 });
 
 describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)", () => {
-  it("enforces refresh immutability, no-widening, and no-resurrection after revoke", async () => {
+  it("enforces refresh immutability, no-widening, permanent placeholder tombstones, and Owner Replace re-apply", async () => {
     const store = createInMemorySessionGrantStore();
     const key = { teamId: TEAM_ID, projectId: PROJECT_ID, sessionId: SESSION_ID };
 
@@ -352,21 +352,132 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
     const st = await store.getSessionState(key);
     assert.equal(st.grants[0].bindings.token.secret.value, "secret_alpha_2");
 
-    // Widening endpoint fails closed.
+    // Widening endpoint fails closed on automated refresh AND on Owner Replace reusing the active placeholder.
     const widened = makeBearerGrant("secret_alpha_3");
     widened.profile.endpoints = [{ host: "*.example.test", port: 443 }];
     const widenRes = store.upsertSessionGrant(key, widened);
     assert.equal(widenRes.ok, false);
     assert.equal(widenRes.error, "scb_grant_conflict");
 
-    // Revoke retains tombstone and blocks resurrection of the same grant_id.
+    const widenReplaceRes = store.putSessionGrants(key, [widened]);
+    assert.equal(widenReplaceRes.ok, false);
+    assert.equal(widenReplaceRes.error, "scb_grant_conflict");
+
+    // Revoke retains tombstone and blocks automated refresh resurrection (same or new placeholder).
     assert.equal(store.revokeSessionGrant(key, "gr-bearer"), true);
-    const resurrect = store.upsertSessionGrant(
+    const resurrectSame = store.upsertSessionGrant(
       key,
       makeBearerGrant("secret_alpha_4"),
     );
-    assert.equal(resurrect.ok, false);
-    assert.equal(resurrect.error, "scb_grant_conflict");
+    assert.equal(resurrectSame.ok, false);
+    assert.equal(resurrectSame.error, "scb_grant_conflict");
+
+    const freshPlaceholderGrant = makeBearerGrant("secret_alpha_5");
+    freshPlaceholderGrant.bindings.token.placeholder =
+      "scb_ph_v1_proxyBearerFreshPlaceholder09";
+    const resurrectFresh = store.upsertSessionGrant(key, freshPlaceholderGrant);
+    assert.equal(resurrectFresh.ok, false);
+    assert.equal(resurrectFresh.error, "scb_grant_conflict");
+
+    // Owner Replace rejects reusing the tombstoned placeholder under any grant_id.
+    const reuseOldPh = store.putSessionGrants(key, [
+      makeBearerGrant("secret_alpha_reuse", { grant_id: "gr-other" }),
+    ]);
+    assert.equal(reuseOldPh.ok, false);
+    assert.equal(reuseOldPh.error, "scb_grant_conflict");
+
+    // Owner Replace MAY re-apply the previously revoked grant_id with a newly minted placeholder,
+    // keeping the old placeholder permanently tombstoned.
+    const reapplyRes = store.putSessionGrants(key, [freshPlaceholderGrant]);
+    assert.equal(reapplyRes.ok, true);
+    const afterReapply = await store.getSessionState(key);
+    assert.equal(
+      afterReapply.tombstones.some((t) =>
+        t.placeholders.includes("scb_ph_v1_proxyBearerTestPlaceholder01"),
+      ),
+      true,
+    );
+
+    // Subsequent automated refresh on the newly active grant succeeds.
+    const refreshedAfterReapply = structuredClone(freshPlaceholderGrant);
+    refreshedAfterReapply.bindings.token.secret.value = "secret_alpha_6";
+    assert.equal(
+      store.upsertSessionGrant(key, refreshedAfterReapply).ok,
+      true,
+    );
+
+    // Owner Replace rejects migrating or swapping an active placeholder across grant_ids.
+    const swapKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: "sbx_session_placeholder_swap",
+    };
+    const grantA = makeBearerGrant("secret_a_1", { grant_id: "gr-a" });
+    grantA.profile.credentials[0].env = ["API_TOKEN_A"];
+    grantA.bindings.token.placeholder = "scb_ph_v1_swapPlaceholderAlpha000001";
+    grantA.profile.endpoints = [{ host: "a.example.test", port: 443 }];
+    const grantB = makeBearerGrant("secret_b_1", { grant_id: "gr-b" });
+    grantB.profile.credentials[0].env = ["API_TOKEN_B"];
+    grantB.bindings.token.placeholder = "scb_ph_v1_swapPlaceholderBravo000001";
+    grantB.profile.endpoints = [{ host: "b.example.test", port: 443 }];
+    assert.equal(store.putSessionGrants(swapKey, [grantA, grantB]).ok, true);
+
+    const swappedA = structuredClone(grantA);
+    swappedA.bindings.token.placeholder = grantB.bindings.token.placeholder;
+    swappedA.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const swappedB = structuredClone(grantB);
+    swappedB.bindings.token.placeholder = grantA.bindings.token.placeholder;
+    swappedB.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const swapRes = store.putSessionGrants(swapKey, [swappedA, swappedB]);
+    assert.equal(swapRes.ok, false);
+    assert.equal(swapRes.error, "scb_grant_conflict");
+
+    const migratedC = makeBearerGrant("secret_c_wide", { grant_id: "gr-c" });
+    migratedC.bindings.token.placeholder = grantA.bindings.token.placeholder;
+    migratedC.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const migrateRes = store.putSessionGrants(swapKey, [migratedC]);
+    assert.equal(migrateRes.ok, false);
+    assert.equal(migrateRes.error, "scb_grant_conflict");
+
+    // Original grants and tombstones remain untouched after rejected swaps/migrations.
+    const afterRejectedSwap = await store.getSessionState(swapKey);
+    assert.deepEqual(
+      afterRejectedSwap.grants.map((g) => g.grant_id),
+      ["gr-a", "gr-b"],
+    );
+    assert.equal(afterRejectedSwap.tombstones.length, 0);
+
+    // Automated refresh also cannot revive a revoked mode="inject" grant.
+    const injectKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: "sbx_session_inject_revoke",
+    };
+    const injectGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-inject",
+      mode: "inject",
+      expires_at: EXPIRES_AT,
+      profile: {
+        spec_version: "0.1",
+        id: "inject-profile",
+        credentials: [
+          {
+            id: "token",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        token: { secret: { kind: "inline", value: "secret_inject_1" } },
+      },
+    };
+    assert.equal(store.putSessionGrants(injectKey, [injectGrant]).ok, true);
+    assert.equal(store.revokeSessionGrant(injectKey, "gr-inject"), true);
+    const reviveInject = store.upsertSessionGrant(injectKey, injectGrant);
+    assert.equal(reviveInject.ok, false);
+    assert.equal(reviveInject.error, "scb_grant_conflict");
   });
 });
 
@@ -903,6 +1014,65 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
       await new Promise((resolve) => server.close(resolve));
     }
   });
+
+  it("returns 502 scb_upstream_failed (§8.1) when upstreamTransport fails before response headers", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_up_fail")]);
+
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamTransport: async () => {
+        throw new Error("ECONNREFUSED");
+      },
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = server.address().port;
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    await new Promise((resolve) => sock.once("connect", resolve));
+    try {
+      const res = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(res.status, 502);
+      assert.deepEqual(JSON.parse(res.body), { error: "scb_upstream_failed" });
+    } finally {
+      sock.destroy();
+      await new Promise((resolve) => server.close(resolve));
+    }
+  });
 });
 
 describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
@@ -1098,5 +1268,32 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
     );
     assert.equal(storeErrRes.status, 503);
     assert.deepEqual(await storeErrRes.json(), { error: "scb_store_error" });
+
+    // Returns 502 scb_upstream_failed (§8.1) when upstreamFetch fails.
+    const failingUpstreamFetchHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () => {
+        throw new Error("simulated upstream connection reset");
+      },
+    });
+    const upErrRes = await failingUpstreamFetchHandler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/items",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(upErrRes.status, 502);
+    assert.deepEqual(await upErrRes.json(), { error: "scb_upstream_failed" });
   });
 });

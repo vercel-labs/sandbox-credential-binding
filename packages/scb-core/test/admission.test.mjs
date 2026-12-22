@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   DEFAULT_PLACEHOLDER_PREFIX,
+  SCB_ERROR_CODES,
   canonicalizeGuestFilePath,
   isValidGuestFilePath,
   isValidRfc3339Timestamp,
@@ -19,6 +20,7 @@ const REPO_ROOT = path.resolve(__dirname, "../../..");
 const SCHEMA_DIR = path.join(REPO_ROOT, "schema/v0.1");
 const CONFORMANCE_DIR = path.join(REPO_ROOT, "conformance/v0.1");
 const ADMISSION_CASES_PATH = path.join(CONFORMANCE_DIR, "admission/cases.json");
+const LIFECYCLE_CASES_PATH = path.join(CONFORMANCE_DIR, "lifecycle/cases.json");
 
 const PROFILE_SCHEMA = JSON.parse(
   fs.readFileSync(path.join(SCHEMA_DIR, "profile.schema.json"), "utf8"),
@@ -184,9 +186,14 @@ function validateAgainstSchema(value, schema, rootSchema) {
 describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () => {
   const admissionCorpus = JSON.parse(fs.readFileSync(ADMISSION_CASES_PATH, "utf8"));
 
-  it("loads admission conformance corpus with 38 ADM cases", () => {
+  it("loads admission conformance corpus with 44 ADM cases", () => {
     assert.equal(admissionCorpus.spec_version, "0.1");
-    assert.equal(admissionCorpus.cases.length, 38);
+    assert.equal(admissionCorpus.cases.length, 44);
+  });
+
+  it("exports canonical SCB_ERROR_CODES including scb_upstream_failed (§8.1)", () => {
+    assert.ok(SCB_ERROR_CODES.includes("scb_upstream_failed"));
+    assert.equal(SCB_ERROR_CODES.includes("scb_upstream_error"), false);
   });
 
   for (const testCase of admissionCorpus.cases) {
@@ -274,10 +281,29 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
         }
       }
     }
+
+    const lifecycleCorpus = JSON.parse(
+      fs.readFileSync(LIFECYCLE_CASES_PATH, "utf8"),
+    );
+    for (const testCase of lifecycleCorpus.cases) {
+      const grantsToCheck = [
+        ...(testCase.initial_grants ?? []),
+        ...(testCase.steps ?? []).flatMap((s) =>
+          s.grant ? [s.grant] : (s.grants ?? []),
+        ),
+      ];
+      for (const grant of grantsToCheck) {
+        assert.equal(
+          validateAgainstSchema(grant, RESOLVED_GRANT_SCHEMA, RESOLVED_GRANT_SCHEMA),
+          true,
+          `${testCase.id}: expected resolved-grant.schema.json to accept lifecycle grant`,
+        );
+      }
+    }
   });
 
-  it("allows a single inject grant with overlapping endpoints bound to the same credential", () => {
-    const grant = {
+  it("rejects same-profile overlapping endpoints authorizing the same credential on the same port (§4.2.3)", () => {
+    const injectOverlap = {
       spec_version: "0.1",
       grant_id: "gr-self-overlap",
       mode: "inject",
@@ -297,8 +323,72 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
         token: { secret: { kind: "inline", value: "sk_live_same_secret" } },
       },
     };
-    const res = validateScbGrantBatch([grant]);
-    assert.equal(res.ok, true);
+    const res = validateScbGrantBatch([injectOverlap]);
+    assert.equal(res.ok, false);
+    assert.equal(res.error, "scb_invalid_grant");
+
+    // Wildcard-vs-wildcard overlap on the same port is also rejected.
+    const nestedWildcard = {
+      ...structuredClone(injectOverlap),
+      grant_id: "gr-nested-wild",
+      profile: {
+        ...structuredClone(injectOverlap.profile),
+        endpoints: [
+          { host: "*.sub.example.test", port: 443 },
+          { host: "*.example.test", port: 443 },
+        ],
+      },
+    };
+    const nestedRes = validateScbGrant(nestedWildcard);
+    assert.equal(nestedRes.ok, false);
+    assert.equal(nestedRes.error, "scb_invalid_grant");
+
+    // Duplicate exact host on same port is rejected even when port is omitted vs explicit 443.
+    const dupDefaultPort = {
+      ...structuredClone(injectOverlap),
+      grant_id: "gr-dup-port",
+      profile: {
+        ...structuredClone(injectOverlap.profile),
+        endpoints: [
+          { host: "api.example.test" },
+          { host: "api.example.test", port: 443 },
+        ],
+      },
+    };
+    const dupRes = validateScbGrant(dupDefaultPort);
+    assert.equal(dupRes.ok, false);
+    assert.equal(dupRes.error, "scb_invalid_grant");
+
+    // Same host on distinct ports remains valid.
+    const distinctPorts = {
+      ...structuredClone(injectOverlap),
+      grant_id: "gr-distinct-ports",
+      profile: {
+        ...structuredClone(injectOverlap.profile),
+        endpoints: [
+          { host: "api.example.test", port: 443 },
+          { host: "*.example.test", port: 8443 },
+        ],
+      },
+    };
+    assert.equal(validateScbGrant(distinctPorts).ok, true);
+
+    // Malformed non-array endpoint credentials returns scb_invalid_grant instead of throwing.
+    for (const badCreds of [null, "token", 42, {}]) {
+      const malformedCreds = {
+        ...structuredClone(injectOverlap),
+        grant_id: "gr-malformed-ep-creds",
+        profile: {
+          ...structuredClone(injectOverlap.profile),
+          endpoints: [
+            { host: "api.example.test", port: 443, credentials: badCreds },
+          ],
+        },
+      };
+      const malformedRes = validateScbGrant(malformedCreds);
+      assert.equal(malformedRes.ok, false);
+      assert.equal(malformedRes.error, "scb_invalid_grant");
+    }
   });
 
   it("mintScbPlaceholder generates valid CSPRNG placeholders matching default and custom prefixes", () => {

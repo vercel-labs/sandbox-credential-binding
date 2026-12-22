@@ -786,7 +786,7 @@ describe("lowering, composition, tombstones, and Probe #2 safety invariants", ()
     assert.equal(denyRes.error, "scb_unsupported");
     assert.deepEqual(denyRes.missing_capabilities, ["scb.l7_rules"]);
 
-    // Duplicate host in same profile
+    // Duplicate host in same profile is rejected at admission (§4.2.3)
     const dupHost = makeGrant();
     dupHost.profile.endpoints.push({ host: "api.example.test" });
     const dupHostRes = lowerScbGrantsToNetworkPolicy([dupHost], {
@@ -794,7 +794,7 @@ describe("lowering, composition, tombstones, and Probe #2 safety invariants", ()
       nowMs: NOW_MS,
     });
     assert.equal(dupHostRes.ok, false);
-    assert.equal(dupHostRes.error, "scb_grant_conflict");
+    assert.equal(dupHostRes.error, "scb_invalid_grant");
 
     // Colliding env[] across grants
     const g1 = makeGrant({ grant_id: "gr-1" });

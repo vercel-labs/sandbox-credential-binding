@@ -6,6 +6,7 @@ export {
   matchPathGlob,
   rfc3986PercentEncode,
   validateScbInPlaceRefresh,
+  validateScbOwnerReplace,
 } from "./evaluate.ts";
 
 export {
@@ -20,6 +21,7 @@ export {
 
 export {
   DEFAULT_PLACEHOLDER_PREFIX,
+  SCB_ERROR_CODES,
   canonicalizeGuestFilePath,
   computeRequiredCapabilities,
   isHeaderBasedPlacement,
@@ -42,6 +44,7 @@ export type {
   ScbCapability,
   ScbCredentialDeclaration,
   ScbEndpointDeclaration,
+  ScbErrorCode,
   ScbEvalSessionState,
   ScbFileTemplate,
   ScbGrant,
@@ -64,10 +67,14 @@ export type {
   ScbRefSecret,
   ScbSecretDescriptor,
   ScbSessionTombstone,
+  ScbUpstreamErrorCode,
   ValidateGrantBatchResult,
   ValidateGrantBatchSuccess,
   ValidateGrantFailure,
   ValidateGrantOptions,
   ValidateGrantResult,
   ValidateGrantSuccess,
+  ValidateInPlaceRefreshOptions,
+  ValidateInPlaceRefreshResult,
+  ValidateOwnerReplaceResult,
 } from "./types.ts";

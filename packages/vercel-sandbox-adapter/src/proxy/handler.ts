@@ -372,7 +372,7 @@ export function createVercelSandboxNodeHandler(
         sendNodeJsonError(res, 403, "scb_upstream_blocked");
         return;
       }
-      sendNodeJsonError(res, 502, "scb_upstream_error");
+      sendNodeJsonError(res, 502, "scb_upstream_failed");
     }
   };
 }
@@ -471,7 +471,7 @@ export function createVercelSandboxFetchHandler(
         headers: respHeaders,
       });
     } catch {
-      return new Response(JSON.stringify({ error: "scb_upstream_error" }), {
+      return new Response(JSON.stringify({ error: "scb_upstream_failed" }), {
         status: 502,
         headers: {
           "content-type": "application/json",

@@ -6,6 +6,7 @@ import {
   validateScbGrant,
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
+  validateScbOwnerReplace,
 } from "../../../scb-core/src/index.ts";
 import type { ScbGrant, ScbSessionTombstone } from "../../../scb-core/src/types.ts";
 import type {
@@ -212,64 +213,30 @@ export function createInMemorySessionGrantStore(): InMemorySessionGrantStore {
       const mapKey = formatSessionKey(key);
       const existing = sessions.get(mapKey);
       const prevTombstones = existing?.tombstones ?? [];
-      const revokedIds = new Set(
-        prevTombstones
-          .filter((t) => t.reason === "revoked")
-          .map((t) => t.grantId),
-      );
-      const tombstonedPlaceholders = new Set(
-        prevTombstones.flatMap((t) => t.placeholders),
-      );
 
-      for (const nextGrant of batch.grants) {
-        if (revokedIds.has(nextGrant.grant_id)) {
-          return {
-            ok: false,
-            error: "scb_grant_conflict",
-            reasons: [
-              `grant "${nextGrant.grant_id}" was previously revoked and cannot be resurrected (§7.2)`,
-            ],
-          };
-        }
-        for (const ph of collectPlaceholders(nextGrant)) {
-          if (tombstonedPlaceholders.has(ph)) {
-            return {
-              ok: false,
-              error: "scb_grant_conflict",
-              reasons: [
-                `placeholder for grant "${nextGrant.grant_id}" collides with a tombstoned placeholder (§7.2)`,
-              ],
-            };
-          }
-        }
-        const prev = existing?.grants.find(
-          (g) => g.grant_id === nextGrant.grant_id,
-        );
-        if (prev) {
-          const refresh = validateScbInPlaceRefresh(prev, nextGrant);
-          if (!refresh.ok) {
-            return {
-              ok: false,
-              error: "scb_grant_conflict",
-              reasons: refresh.reasons,
-            };
-          }
-        }
+      // Explicit authenticated Owner Replace (§7.2):
+      // - Permanently tombstoned placeholders can never be reused.
+      // - A previously revoked grant_id may be re-applied with newly minted
+      //   placeholder(s) (or in inject mode), keeping prior tombstones intact.
+      // - Retaining an active grant's existing placeholder enforces in-place
+      //   refresh monotonicity.
+      const replaceCheck = validateScbOwnerReplace(
+        existing?.grants ?? [],
+        batch.grants,
+        prevTombstones,
+      );
+      if (!replaceCheck.ok) {
+        return {
+          ok: false,
+          error: "scb_grant_conflict",
+          reasons: replaceCheck.reasons,
+        };
       }
 
-      // Any previously active grant omitted from the new batch becomes revoked.
-      const nextIds = new Set(batch.grants.map((g) => g.grant_id));
-      const nextTombstones = [...prevTombstones];
-      for (const oldGrant of existing?.grants ?? []) {
-        if (!nextIds.has(oldGrant.grant_id)) {
-          const placeholders = collectPlaceholders(oldGrant);
-          nextTombstones.push({
-            grantId: oldGrant.grant_id,
-            placeholders,
-            reason: "revoked",
-          });
-        }
-      }
+      const nextTombstones = [
+        ...prevTombstones,
+        ...replaceCheck.newlyTombstoned,
+      ];
 
       sessions.set(mapKey, {
         grants: batch.grants.map((g) => structuredClone(g)),
@@ -300,25 +267,13 @@ export function createInMemorySessionGrantStore(): InMemorySessionGrantStore {
       const existing = sessions.get(mapKey);
       const prevTombstones = existing?.tombstones ?? [];
 
-      if (
-        prevTombstones.some(
-          (t) => t.reason === "revoked" && t.grantId === nextGrant.grant_id,
-        )
-      ) {
-        return {
-          ok: false,
-          error: "scb_grant_conflict",
-          reasons: [
-            `grant "${nextGrant.grant_id}" was previously revoked and cannot be resurrected (§7.2)`,
-          ],
-        };
-      }
-
       const prevGrant = existing?.grants.find(
         (g) => g.grant_id === nextGrant.grant_id,
       );
       if (prevGrant) {
-        const refresh = validateScbInPlaceRefresh(prevGrant, nextGrant);
+        const refresh = validateScbInPlaceRefresh(prevGrant, nextGrant, {
+          tombstones: prevTombstones,
+        });
         if (!refresh.ok) {
           return {
             ok: false,
@@ -326,6 +281,21 @@ export function createInMemorySessionGrantStore(): InMemorySessionGrantStore {
             reasons: refresh.reasons,
           };
         }
+      } else if (
+        prevTombstones.some(
+          (t) => t.reason === "revoked" && t.grantId === nextGrant.grant_id,
+        )
+      ) {
+        // Automated Refresh / single-grant upsert MUST NOT revive a previously
+        // revoked grant_id in either placeholder or inject mode (§7.2).
+        const refresh = validateScbInPlaceRefresh(null, nextGrant, {
+          tombstones: prevTombstones,
+        });
+        return {
+          ok: false,
+          error: "scb_grant_conflict",
+          reasons: refresh.ok ? [] : refresh.reasons,
+        };
       } else {
         const tombstonedPlaceholders = new Set(
           prevTombstones.flatMap((t) => t.placeholders),

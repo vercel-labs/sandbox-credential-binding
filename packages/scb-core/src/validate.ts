@@ -4,6 +4,7 @@ import type {
   ScbCapability,
   ScbCredentialDeclaration,
   ScbEndpointDeclaration,
+  ScbErrorCode,
   ScbGrant,
   ScbGrantMode,
   ScbHttpRule,
@@ -15,6 +16,24 @@ import type {
 } from "./types.ts";
 
 export const DEFAULT_PLACEHOLDER_PREFIX = "scb_ph_v1_";
+
+/**
+ * Canonical SCB v0.1 error-code registry (§8.1).
+ */
+export const SCB_ERROR_CODES: readonly ScbErrorCode[] = [
+  "scb_invalid_grant",
+  "scb_unsupported",
+  "scb_grant_conflict",
+  "scb_authority_mismatch",
+  "scb_malformed_path",
+  "scb_duplicate_slot",
+  "scb_plaintext_refused",
+  "scb_grant_expired",
+  "scb_grant_revoked",
+  "scb_placeholder_misbound",
+  "scb_endpoint_denied",
+  "scb_upstream_failed",
+];
 const BASE64URL_ALPHABET =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
@@ -735,13 +754,58 @@ function validateProfile(
   if (!Array.isArray(rawProfile.endpoints) || rawProfile.endpoints.length === 0) {
     reasons.push("grant.profile.endpoints: must be a non-empty array");
   } else {
+    const parsedEndpoints: Array<{
+      index: number;
+      host: string;
+      port: number;
+      creds: Set<string>;
+    }> = [];
     for (let i = 0; i < rawProfile.endpoints.length; i += 1) {
-      validateEndpoint(
+      const ep = validateEndpoint(
         rawProfile.endpoints[i],
         `grant.profile.endpoints[${i}]`,
         credIds,
         reasons,
       );
+      if (
+        ep &&
+        typeof ep.host === "string" &&
+        isValidHostPattern(ep.host) &&
+        (ep.port === undefined ||
+          (typeof ep.port === "number" &&
+            Number.isInteger(ep.port) &&
+            ep.port >= 1 &&
+            ep.port <= 65535))
+      ) {
+        const port = ep.port ?? 443;
+        const epCreds =
+          ep.credentials === undefined
+            ? credIds
+            : Array.isArray(ep.credentials)
+              ? new Set(
+                  ep.credentials.filter(
+                    (cid) => typeof cid === "string" && credIds.has(cid),
+                  ),
+                )
+              : new Set<string>();
+        for (const prev of parsedEndpoints) {
+          if (prev.port !== port || !hostsOverlap(prev.host, ep.host)) {
+            continue;
+          }
+          const shared: string[] = [];
+          for (const cid of epCreds) {
+            if (prev.creds.has(cid)) {
+              shared.push(cid);
+            }
+          }
+          if (shared.length > 0) {
+            reasons.push(
+              `grant.profile.endpoints[${i}]: endpoint "${ep.host}:${port}" overlaps earlier endpoint "${prev.host}:${prev.port}" for credential(s) ${shared.map((c) => `"${c}"`).join(", ")} (§4.2.3)`,
+            );
+          }
+        }
+        parsedEndpoints.push({ index: i, host: ep.host, port, creds: epCreds });
+      }
     }
   }
 

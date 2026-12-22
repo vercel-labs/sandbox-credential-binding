@@ -41,6 +41,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_authority_mismatch",
+        "error_body": { "error": "scb_authority_mismatch" },
         "upstream_received": false
       }
     },
@@ -58,6 +59,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_authority_mismatch",
+        "error_body": { "error": "scb_authority_mismatch" },
         "upstream_received": false
       }
     }

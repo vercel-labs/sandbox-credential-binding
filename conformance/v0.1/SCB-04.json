@@ -64,6 +64,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_placeholder_misbound",
+        "error_body": { "error": "scb_placeholder_misbound" },
         "upstream_received": false
       }
     },
@@ -81,6 +82,7 @@
       "expect": {
         "client_status": 403,
         "error_code": "scb_placeholder_misbound",
+        "error_body": { "error": "scb_placeholder_misbound" },
         "upstream_received": false
       }
     }

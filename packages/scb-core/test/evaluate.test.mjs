@@ -10,12 +10,15 @@ import {
   compilePathGlobToRe2,
   evaluateScbHttpRequest,
   matchPathGlob,
+  validateScbGrant,
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
+  validateScbOwnerReplace,
 } from "../src/index.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFORMANCE_DIR = path.resolve(__dirname, "../../../conformance/v0.1");
+const LIFECYCLE_CASES_PATH = path.join(CONFORMANCE_DIR, "lifecycle/cases.json");
 
 function materializeGrants(rawGrants, nowMs) {
   return (rawGrants ?? []).map((raw) => {
@@ -140,11 +143,20 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
             if (!batch.ok) {
               assert.equal(batch.error, expectedCode);
             } else {
-              const missing = batch.required_capabilities.filter(
-                (c) => !supportedCaps.has(c),
+              const replace = validateScbOwnerReplace(
+                activeGrants,
+                batch.grants,
+                tombstones,
               );
-              assert.equal(expectedCode, "scb_unsupported");
-              assert.ok(missing.length > 0);
+              if (!replace.ok) {
+                assert.equal(replace.error, expectedCode);
+              } else {
+                const missing = batch.required_capabilities.filter(
+                  (c) => !supportedCaps.has(c),
+                );
+                assert.equal(expectedCode, "scb_unsupported");
+                assert.ok(missing.length > 0);
+              }
             }
           } else {
             assert.equal(
@@ -152,20 +164,17 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
               true,
               `set_grants failed in ${fixture.id} step ${idx}: ${JSON.stringify(batch)}`,
             );
-            // Enforce §7.2 in-place refresh invariants when replacing an existing grant_id.
-            for (const nextGrant of batch.grants) {
-              const prev = activeGrants.find(
-                (g) => g.grant_id === nextGrant.grant_id,
-              );
-              if (prev) {
-                const refresh = validateScbInPlaceRefresh(prev, nextGrant);
-                assert.equal(
-                  refresh.ok,
-                  true,
-                  `in-place refresh failed: ${JSON.stringify(refresh)}`,
-                );
-              }
-            }
+            const replace = validateScbOwnerReplace(
+              activeGrants,
+              batch.grants,
+              tombstones,
+            );
+            assert.equal(
+              replace.ok,
+              true,
+              `set_grants owner replace failed in ${fixture.id} step ${idx}: ${JSON.stringify(replace)}`,
+            );
+            tombstones.push(...replace.newlyTombstoned);
             activeGrants = batch.grants;
           }
           continue;
@@ -204,6 +213,9 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
             assert.equal(decision.status, expect.client_status);
             if (expect.error_code) {
               assert.equal(decision.error, expect.error_code);
+            }
+            if (expect.error_body) {
+              assert.deepEqual({ error: decision.error }, expect.error_body);
             }
           } else {
             assert.equal(
@@ -550,50 +562,69 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
     });
     assert.equal(validateScbInPlaceRefresh(base, narrowedWithExtraDeny).ok, true);
 
-    // Overlapping endpoints: removing or reordering an earlier restrictive
-    // shadowing endpoint ahead of a broader permissive wildcard MUST fail.
-    const shadowedBase = structuredClone(base);
-    shadowedBase.profile.endpoints = [
+    // Valid disjoint narrowing (splitting *.example.test into disjoint exact
+    // hosts) succeeds and rejects overlapping endpoints in `next`.
+    const wildcardBase = structuredClone(base);
+    wildcardBase.profile.endpoints = [
+      {
+        host: "*.example.test",
+        port: 443,
+        rules: [
+          { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+          { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+        ],
+      },
+    ];
+
+    const disjointNarrowed = structuredClone(wildcardBase);
+    disjointNarrowed.profile.endpoints = [
+      {
+        host: "a.example.test",
+        port: 443,
+        rules: [
+          { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+          { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+        ],
+      },
+      {
+        host: "b.example.test",
+        port: 443,
+        rules: [
+          { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+          { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+          { action: "deny", methods: ["GET"], paths: ["/v1/private/**"] },
+        ],
+      },
+    ];
+    assert.equal(
+      validateScbInPlaceRefresh(wildcardBase, disjointNarrowed).ok,
+      true,
+    );
+
+    // Overlapping endpoints in `next` are rejected unconditionally (§4.2.3).
+    const overlappingNext = structuredClone(wildcardBase);
+    overlappingNext.profile.endpoints = [
       {
         host: "api.example.test",
         port: 443,
-        rules: [{ action: "deny", paths: ["/admin/**"] }],
+        rules: [{ action: "deny", paths: ["/v1/admin/**"] }],
       },
       {
         host: "*.example.test",
         port: 443,
+        rules: [
+          { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+          { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+        ],
       },
     ];
-
-    const droppedShadow = structuredClone(shadowedBase);
-    droppedShadow.profile.endpoints = [{ host: "*.example.test", port: 443 }];
-    assert.equal(validateScbInPlaceRefresh(shadowedBase, droppedShadow).ok, false);
-
-    const reorderedShadow = structuredClone(shadowedBase);
-    reorderedShadow.profile.endpoints = [
-      shadowedBase.profile.endpoints[1],
-      shadowedBase.profile.endpoints[0],
-    ];
-    assert.equal(validateScbInPlaceRefresh(shadowedBase, reorderedShadow).ok, false);
-
-    // Keeping the shadowing endpoint in order, or carrying its deny onto the
-    // broader wildcard itself, is non-widening and allowed.
-    const preservedShadow = structuredClone(shadowedBase);
-    preservedShadow.bindings.token.secret.value = "real-secret-gamma";
-    assert.equal(validateScbInPlaceRefresh(shadowedBase, preservedShadow).ok, true);
-
-    const narrowedWildcard = structuredClone(shadowedBase);
-    narrowedWildcard.profile.endpoints = [
-      {
-        host: "*.example.test",
-        port: 443,
-        rules: [{ action: "deny", paths: ["/admin/**"] }],
-      },
-    ];
-    assert.equal(validateScbInPlaceRefresh(shadowedBase, narrowedWildcard).ok, true);
+    assert.equal(
+      validateScbInPlaceRefresh(wildcardBase, overlappingNext).ok,
+      false,
+    );
 
     // Appending an unrestricted duplicate behind a restrictive endpoint MUST
-    // fail for both inject grants (union semantics) and placeholder grants.
+    // fail for both inject grants and placeholder grants.
     const injectBase = {
       spec_version: "0.1",
       grant_id: "gr-inject-1",
@@ -632,6 +663,131 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
       port: 443,
     });
     assert.equal(validateScbInPlaceRefresh(base, duplicatedPlaceholder).ok, false);
+
+    // Automated refresh cannot revive a revoked placeholder or inject grant.
+    const phRevokeRes = validateScbInPlaceRefresh(null, base, {
+      tombstones: [
+        {
+          grantId: base.grant_id,
+          placeholders: [base.bindings.token.placeholder],
+          reason: "revoked",
+        },
+      ],
+    });
+    assert.equal(phRevokeRes.ok, false);
+    assert.equal(phRevokeRes.error, "scb_grant_conflict");
+
+    const injectRevokeRes = validateScbInPlaceRefresh(null, injectBase, {
+      tombstones: [
+        {
+          grantId: injectBase.grant_id,
+          placeholders: [],
+          reason: "revoked",
+        },
+      ],
+    });
+    assert.equal(injectRevokeRes.ok, false);
+    assert.equal(injectRevokeRes.error, "scb_grant_conflict");
+  });
+
+  it("evaluateScbHttpRequest fails closed on deny rules even if given unvalidated overlapping endpoints (defense in depth)", () => {
+    for (const mode of ["placeholder", "inject"]) {
+      for (const order of ["wildcard-first", "exact-first"]) {
+        const wildcardEp = {
+          host: "*.example.test",
+          port: 443,
+          rules: [{ action: "allow", methods: ["GET"], paths: ["/v1/**"] }],
+        };
+        const exactDenyEp = {
+          host: "api.example.test",
+          port: 443,
+          rules: [
+            { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
+            { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+          ],
+        };
+        const grant = {
+          spec_version: "0.1",
+          grant_id: `gr-overlap-${mode}-${order}`,
+          expires_at: expiresAt,
+          mode,
+          profile: {
+            spec_version: "0.1",
+            id: "overlap-defense",
+            credentials: [
+              {
+                id: "token",
+                placements: [{ kind: "authorization", scheme: "bearer" }],
+              },
+            ],
+            endpoints:
+              order === "wildcard-first"
+                ? [wildcardEp, exactDenyEp]
+                : [exactDenyEp, wildcardEp],
+          },
+          bindings: {
+            token:
+              mode === "placeholder"
+                ? {
+                    placeholder: "scb_ph_v1_overlapDefenseToken00001",
+                    secret: { kind: "inline", value: "real-secret-overlap" },
+                  }
+                : {
+                    secret: { kind: "inline", value: "real-secret-overlap" },
+                  },
+          },
+        };
+
+        const rawHeaders =
+          mode === "placeholder"
+            ? [["Authorization", "Bearer scb_ph_v1_overlapDefenseToken00001"]]
+            : [];
+
+        const denied = evaluateScbHttpRequest(
+          {
+            method: "GET",
+            scheme: "https",
+            host: "api.example.test",
+            sni: "api.example.test",
+            rawPath: "/v1/admin/keys",
+            rawHeaders,
+          },
+          { grants: [grant] },
+          { nowMs },
+        );
+        if (mode === "placeholder") {
+          assert.equal(
+            denied.action,
+            "reject",
+            `expected reject for ${mode}/${order}, got ${JSON.stringify(denied)}`,
+          );
+          assert.equal(denied.status, 403);
+          assert.equal(denied.error, "scb_endpoint_denied");
+        } else {
+          // In inject mode, a denied endpoint must NOT inject the credential!
+          assert.equal(denied.action, "forward");
+          assert.equal(getHeaderMap(denied.headers).has("authorization"), false);
+        }
+
+        const allowed = evaluateScbHttpRequest(
+          {
+            method: "GET",
+            scheme: "https",
+            host: "api.example.test",
+            sni: "api.example.test",
+            rawPath: "/v1/items",
+            rawHeaders,
+          },
+          { grants: [grant] },
+          { nowMs },
+        );
+        assert.equal(allowed.action, "forward");
+        assert.equal(
+          getHeaderMap(allowed.headers).get("authorization"),
+          "Bearer real-secret-overlap",
+        );
+      }
+    }
   });
 
   it("canonicalizeRequestPath handles valid paths and rejects malformed ones", () => {
@@ -715,4 +871,164 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
       "non-backtracking matchPathGlob must finish ReDoS probe quickly",
     );
   });
+});
+
+describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-08)", () => {
+  const corpus = JSON.parse(fs.readFileSync(LIFECYCLE_CASES_PATH, "utf8"));
+  const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+  it("loads lifecycle conformance corpus with 8 LFC cases", () => {
+    assert.equal(corpus.spec_version, "0.1");
+    assert.equal(corpus.cases.length, 8);
+  });
+
+  for (const testCase of corpus.cases) {
+    it(`${testCase.id}: ${testCase.name}`, () => {
+      const initBatch = validateScbGrantBatch(testCase.initial_grants, {
+        allowNonExpiring: false,
+        requirePlaceholders: true,
+      });
+      assert.equal(
+        initBatch.ok,
+        true,
+        `${testCase.id}: initial grants failed validation: ${JSON.stringify(initBatch)}`,
+      );
+      let activeGrants = initBatch.grants;
+      const tombstones = [];
+
+      for (let idx = 0; idx < testCase.steps.length; idx += 1) {
+        const step = testCase.steps[idx];
+
+        if (step.action === "revoke_grant") {
+          const target = activeGrants.find((g) => g.grant_id === step.grant_id);
+          assert.ok(target, `${testCase.id} step ${idx}: grant ${step.grant_id} not found`);
+          tombstones.push({
+            grantId: target.grant_id,
+            placeholders: Object.values(target.bindings)
+              .map((b) => b.placeholder)
+              .filter(Boolean),
+            reason: "revoked",
+          });
+          activeGrants = activeGrants.filter((g) => g.grant_id !== step.grant_id);
+          continue;
+        }
+
+        if (step.action === "refresh_grant") {
+          const validated = validateScbGrant(step.grant, {
+            allowNonExpiring: false,
+            requirePlaceholders: true,
+          });
+          assert.equal(validated.ok, true, `${testCase.id} step ${idx}: invalid grant`);
+          const existing =
+            activeGrants.find((g) => g.grant_id === validated.grant.grant_id) ??
+            null;
+          const refresh = validateScbInPlaceRefresh(existing, validated.grant, {
+            tombstones,
+          });
+          if (step.expect.ok) {
+            assert.equal(
+              refresh.ok,
+              true,
+              `${testCase.id} step ${idx}: expected refresh ok, got ${JSON.stringify(refresh)}`,
+            );
+            const candidate = activeGrants.map((g) =>
+              g.grant_id === validated.grant.grant_id ? validated.grant : g,
+            );
+            const batch = validateScbGrantBatch(candidate, {
+              allowNonExpiring: false,
+              requirePlaceholders: true,
+            });
+            assert.equal(batch.ok, true);
+            activeGrants = batch.grants;
+          } else {
+            assert.equal(refresh.ok, false, `${testCase.id} step ${idx}: expected refresh failure`);
+            assert.equal(refresh.error, step.expect.error);
+          }
+          continue;
+        }
+
+        if (step.action === "owner_replace_grants") {
+          const batch = validateScbGrantBatch(step.grants, {
+            allowNonExpiring: false,
+            requirePlaceholders: true,
+          });
+          assert.equal(batch.ok, true, `${testCase.id} step ${idx}: invalid grant batch`);
+          const replace = validateScbOwnerReplace(
+            activeGrants,
+            batch.grants,
+            tombstones,
+          );
+          if (step.expect.ok) {
+            assert.equal(
+              replace.ok,
+              true,
+              `${testCase.id} step ${idx}: expected owner replace ok, got ${JSON.stringify(replace)}`,
+            );
+            if (step.expect.retire_grant_ids) {
+              assert.deepEqual(
+                replace.retireGrantIds,
+                step.expect.retire_grant_ids,
+              );
+            }
+            if (step.expect.tombstoned_placeholders) {
+              const newly = replace.newlyTombstoned.flatMap(
+                (t) => t.placeholders,
+              );
+              assert.deepEqual(newly, step.expect.tombstoned_placeholders);
+            }
+            tombstones.push(...replace.newlyTombstoned);
+            activeGrants = batch.grants;
+          } else {
+            assert.equal(
+              replace.ok,
+              false,
+              `${testCase.id} step ${idx}: expected owner replace failure`,
+            );
+            assert.equal(replace.error, step.expect.error);
+          }
+          continue;
+        }
+
+        if (step.action === "request") {
+          const decision = evaluateScbHttpRequest(
+            {
+              method: step.method,
+              scheme: step.scheme ?? "https",
+              host: step.host,
+              port: step.port,
+              sni: step.sni,
+              rawPath: step.target,
+              rawHeaders: stepToRawHeaders(step),
+            },
+            { grants: activeGrants, tombstones },
+            { nowMs },
+          );
+          const expect = step.expect;
+          if (expect.upstream_received === false) {
+            assert.equal(decision.action, "reject");
+            assert.equal(decision.status, expect.client_status);
+            if (expect.error_code) {
+              assert.equal(decision.error, expect.error_code);
+            }
+            if (expect.error_body) {
+              assert.deepEqual({ error: decision.error }, expect.error_body);
+            }
+          } else {
+            assert.equal(decision.action, "forward");
+            const hdrs = getHeaderMap(decision.headers);
+            if (expect.upstream_headers) {
+              for (const [k, v] of Object.entries(expect.upstream_headers)) {
+                assert.equal(hdrs.get(k.toLowerCase()), v);
+              }
+            }
+            if (expect.upstream_headers_absent) {
+              for (const k of expect.upstream_headers_absent) {
+                assert.equal(hdrs.has(k.toLowerCase()), false);
+              }
+            }
+          }
+        }
+      }
+    });
+  }
 });

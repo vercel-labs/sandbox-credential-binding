@@ -19,7 +19,9 @@ enforced by the admission conformance suite in
 [`conformance/v0.1/admission/cases.json`](../../conformance/v0.1/admission/cases.json)
 and implemented in [`packages/scb-core/`](../../packages/scb-core/):
 
-- Unique `credentials[].id` within a profile and duplicate placement rejection.
+- Unique `credentials[].id` within a profile, duplicate placement rejection, and
+  non-overlapping `(host, port)` endpoints per authorized credential within a
+  single profile (§4.2.3).
 - Referential integrity of `endpoints[].credentials` and `bindings` keys against
   `profile.credentials` (including `required: true` enforcement).
 - Forbidden framing and hop-by-hop headers (`host`, `authorization`, `:pseudo`, etc.).

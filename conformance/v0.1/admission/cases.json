@@ -1348,6 +1348,297 @@
         "schema_valid": true,
         "error": "scb_invalid_grant"
       }
+    },
+    {
+      "id": "ADM-39",
+      "name": "rejects same-profile overlapping endpoints (wildcard-first, mode placeholder) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-ph-wild-first",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-ph-wild.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+              },
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_overlap_01" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-40",
+      "name": "rejects same-profile overlapping endpoints (exact-first, mode placeholder) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-ph-exact-first",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-ph-exact.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              },
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "rules": [{ "action": "allow", "methods": ["GET"], "paths": ["/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_overlap_02" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-41",
+      "name": "rejects same-profile overlapping endpoints (wildcard-first, mode inject) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-inj-wild-first",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-inj-wild.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443
+              },
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_overlap_03" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-42",
+      "name": "rejects same-profile overlapping endpoints (exact-first, mode inject) (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-overlap-inj-exact-first",
+          "mode": "inject",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "overlap-inj-exact.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "rules": [{ "action": "deny", "methods": ["GET"], "paths": ["/admin/**"] }]
+              },
+              {
+                "host": "*.example.test",
+                "port": 443
+              }
+            ]
+          },
+          "bindings": {
+            "token": {
+              "secret": { "kind": "inline", "value": "sk_live_overlap_04" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": false,
+        "schema_valid": true,
+        "error": "scb_invalid_grant"
+      }
+    },
+    {
+      "id": "ADM-43",
+      "name": "allows overlapping host patterns in one profile when ports are distinct or authorized credentials are disjoint (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-disjoint-port-and-cred",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "disjoint-ep.api",
+            "credentials": [
+              {
+                "id": "cred_a",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              },
+              {
+                "id": "cred_b",
+                "placements": [{ "kind": "header", "name": "X-API-Key" }]
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "*.example.test",
+                "port": 443,
+                "credentials": ["cred_a"]
+              },
+              {
+                "host": "api.example.test",
+                "port": 8443,
+                "credentials": ["cred_a"]
+              },
+              {
+                "host": "api.example.test",
+                "port": 443,
+                "credentials": ["cred_b"]
+              }
+            ]
+          },
+          "bindings": {
+            "cred_a": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_disjoint_a" }
+            },
+            "cred_b": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_disjoint_b" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
+    },
+    {
+      "id": "ADM-44",
+      "name": "batch allows independent placeholder grants with distinct placeholders on overlapping hosts (§4.2.3)",
+      "grants": [
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-batch-wild",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "batch-wild.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "*.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+              "secret": { "kind": "inline", "value": "sk_live_batch_wild" }
+            }
+          }
+        },
+        {
+          "spec_version": "0.1",
+          "grant_id": "gr-batch-exact",
+          "mode": "placeholder",
+          "expires_at": "2026-12-10T00:00:00Z",
+          "profile": {
+            "spec_version": "0.1",
+            "id": "batch-exact.api",
+            "credentials": [
+              {
+                "id": "token",
+                "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+              }
+            ],
+            "endpoints": [{ "host": "api.example.test", "port": 443 }]
+          },
+          "bindings": {
+            "token": {
+              "placeholder": "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+              "secret": { "kind": "inline", "value": "sk_live_batch_exact" }
+            }
+          }
+        }
+      ],
+      "expected": {
+        "ok": true,
+        "schema_valid": true,
+        "required_capabilities": ["scb.core"]
+      }
     }
   ]
 }

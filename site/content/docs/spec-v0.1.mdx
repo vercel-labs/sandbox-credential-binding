@@ -439,6 +439,17 @@ credentials in the profile are bound:
   - **`paths`** _(array of string, OPTIONAL)_: Non-empty list of patterns
     matching `path-glob`. Omitted defaults to `["/**"]`.
 
+- **Disjoint endpoints per credential (Normative):** Within a single Profile's
+  `endpoints` array, two Endpoint Declarations on the same effective `port`
+  whose `host` patterns can match a common hostname (for example,
+  `*.example.test` and `api.example.test`, `*.sub.example.test` and
+  `*.example.test`, or duplicate host entries) MUST NOT both authorize the same
+  credential `id` (taking omitted `credentials` as authorizing all credentials
+  in `profile.credentials`). Validators MUST reject overlapping single-profile
+  endpoints with `scb_invalid_grant`. Independent `placeholder` grants in a
+  batch with distinct placeholders MAY still target overlapping hosts; cross-
+  grant `inject` collisions remain governed by §6.1 Step 5 (`scb_grant_conflict`).
+
 > **Note:** SCB v0.1 permits credential substitution exclusively over HTTPS
 > (TLS). Plaintext HTTP destinations are intentionally unrepresentable in
 > `Endpoint Declaration`.
@@ -727,10 +738,10 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
      non-ASCII bytes MUST be rejected).
    - If `G.mode == "placeholder"`, verify `B.placeholder` is present, matches
      `placeholder-value` (using `credential.placeholder_prefix` or the default
-     `"scb_ph_v1_"`), and is not already active under a _different_
-     `grant_id` in `S` (returning `scb_grant_conflict` on duplicate `grant_id`
-     within a batch, duplicate `placeholder`, or colliding guest `env[]` /
-     `files[].path`).
+     `"scb_ph_v1_"`), is not permanently `Tombstoned` in `S.known_placeholders`,
+     and is not already active under a _different_ `grant_id` in `S` (returning
+     `scb_grant_conflict` on duplicate `grant_id` within a batch, duplicate or
+     tombstoned `placeholder`, or colliding guest `env[]` / `files[].path`).
 5. If `G.mode == "inject"`:
    - Verify that every credential in `G.profile.credentials` has exactly one
      placement and that its `kind` is one of `authorization`, `header`, or
@@ -739,8 +750,8 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
      another active `inject` grant targeting the same `(host, port)` and the
      same wire slot (unless disjoint rules make them mutually exclusive; when
      in doubt, reject with `scb_grant_conflict`).
-6. If `G.grant_id` already exists in `S`:
-   - Apply the **In-Place Refresh** rules of §7.2.
+6. If `G.grant_id` already exists in `S` or was previously `Revoked` in `S`:
+   - Apply the **In-Place Refresh** or **Owner Replace** rules of §7.2.
 7. Otherwise, atomically insert `G` into `S.active_grants`, register every
    placeholder of `G` in `S.known_placeholders` as `active`, and update the
    proxy's TLS-interception host table so every `(host, port)` in
@@ -1015,7 +1026,14 @@ Each `(grant_id, placeholder)` managed by an egress proxy follows four states:
 
 <GrantLifecycleDiagram />
 
-### 7.2 Secret Rotation and TTL Extension
+### 7.2 Secret Rotation, TTL Extension, and Owner Replace
+
+SCB distinguishes two host-side mutation operations on a sandbox's grant set:
+**Automated In-Place Refresh** (rotating a short-lived secret or extending TTL
+for an already-active grant) and **Explicit Authenticated Owner Replace** (an
+explicit owner-initiated declarative replacement of the sandbox's grant set).
+
+#### Automated In-Place Refresh
 
 When the Sandbox Runtime refreshes a short-lived upstream token (for example an
 OAuth access token or rotating vault lease) and re-submits an existing
@@ -1025,16 +1043,19 @@ and rules**, a new `secret.value`, and/or a new `expires_at`:
 1. The proxy MUST validate the refreshed grant atomically before replacing the
    active state; if validation fails, the previous active grant MUST remain
    intact (unless already expired).
-2. **No silent escalation or resurrection (Normative):** On an in-place refresh
-   for an existing `grant_id`, the proxy MUST reject the refresh with
-   `scb_grant_conflict` if:
-   - `grant_id` was previously `Revoked` (revoked grants and tombstoned
-     placeholders MUST NOT be resurrected; issue a new `grant_id` and fresh
-     placeholder instead);
+2. **No silent escalation or resurrection (Normative):** Automated In-Place
+   Refresh is strictly monotonic and applies ONLY to a currently active
+   `grant_id`. The proxy MUST reject the refresh with `scb_grant_conflict` if:
+   - `grant_id` was previously `Revoked` (automated Refresh MUST NOT revive a
+     revoked grant in either `"placeholder"` or `"inject"` mode), or no active
+     grant with `grant_id` exists;
+   - any bound credential's `placeholder` is permanently `Tombstoned` in
+     `known_placeholders`;
    - `mode` changes (e.g., `"placeholder"` -> `"inject"`), or any bound
      credential's `placeholder` changes;
-   - the refreshed grant widens `endpoints` (adding hosts/ports or broadening
-     host patterns) or widens `rules` compared to the active grant.
+   - the refreshed grant adds placements, widens `endpoints` (adding hosts/ports
+     or broadening host patterns), or widens `rules` compared to the active
+     grant.
 3. Upon success, the proxy swaps the in-memory secret bytes, `endpoints`/`rules`,
    and `expires_at` atomically. Active keep-alive connections and HTTP/2 streams
    SHOULD be preserved for endpoints that remain authorized, and MUST be closed
@@ -1042,6 +1063,32 @@ and rules**, a new `secret.value`, and/or a new `expires_at`:
    (§7.3).
 4. Because the guest-visible placeholder string is unchanged, no guest process
    needs to restart or re-read environment variables.
+
+#### Explicit Authenticated Owner Replace
+
+1. **Permanent placeholder revocation (Normative):** Revoked placeholders MUST
+   remain permanently `Tombstoned` (`403 scb_grant_revoked`) for the session
+   lifetime and MUST NEVER be reused under any operation—neither Automated
+   Refresh nor Owner Replace (`scb_grant_conflict`).
+2. **Repeatable declarative `grant_id` with newly minted placeholders:** An
+   explicit authenticated **Owner Replace** (such as re-applying a declarative
+   grant manifest) MAY re-apply a previously revoked `grant_id` **ONLY** when:
+   - for `mode: "placeholder"`, every bound credential uses a **newly minted
+     placeholder** distinct from all active and tombstoned placeholders, while
+     all previously revoked placeholder(s) remain permanently `Tombstoned` in
+     `known_placeholders` (`403 scb_grant_revoked`) and prior connections tagged
+     with the revoked grant have been retired (§7.3);
+   - for `mode: "inject"`, prior connections tagged with the revoked grant have
+     been retired (§7.3).
+3. **Active `grant_id` replacement:** If an Owner Replace retains an active
+   grant's existing placeholder(s) on the same `grant_id`, it is treated as an
+   In-Place Refresh and MUST obey the monotonicity rules above. If an Owner
+   Replace replaces an active `grant_id` with newly minted placeholder(s), the
+   previous placeholder(s) MUST be transitioned to `Tombstoned` (`revoked`) and
+   prior connections tagged with that `grant_id` MUST be retired before
+   acknowledgement. Once a newly minted grant is active under `grant_id`,
+   subsequent Automated In-Place Refreshes of that active grant proceed normally
+   while prior tombstoned placeholders remain permanently `403`.
 
 ### 7.3 Expiration and Revocation
 
@@ -1108,6 +1155,7 @@ conformance suite):
 | `scb_grant_revoked`        | Request             | `403`         | Known placeholder's grant was revoked.                                             |
 | `scb_placeholder_misbound` | Request             | `403`         | Known placeholder presented on unbound host/port or wrong placement slot.          |
 | `scb_endpoint_denied`      | Request             | `403`         | Request method or canonical path denied by `endpoints[].rules`.                    |
+| `scb_upstream_failed`      | Request             | `502`         | Upstream TCP/TLS connection or HTTP roundtrip failed.                              |
 
 ### 8.2 Diagnostics and Redaction
 
@@ -1275,29 +1323,29 @@ through `SCB-19` test end-to-end wire behavior, while `SCB-20.json` and
 `SCB-21.json` are fail-closed admission stubs asserting `scb_unsupported` until
 positive-path fixtures accompany their first reference implementations.
 
-| ID       | Capability           | Test Objective                                                                                             | Expected Result                                                                                                                                      |
-| -------- | -------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SCB-01` | `scb.core`           | `authorization(bearer)` substitution (case-insensitive `bearer`/`Bearer` scheme preservation)              | Upstream receives real secret; scheme casing preserved.                                                                                              |
-| `SCB-02` | `scb.core`           | `authorization_basic_password` decode/re-encode preserving username and secrets containing `:`             | Upstream receives `Basic base64(user + ":" + secret)`.                                                                                               |
-| `SCB-03` | `scb.core`           | `header` placement with case-insensitive header name and optional `prefix`                                 | Upstream receives `<prefix><secret>`.                                                                                                                |
-| `SCB-04` | `scb.core`           | Cross-host confused-deputy probe (placeholder for Host A sent in `Authorization` to inspected Host B)      | Proxy returns `403` (`scb_placeholder_misbound`); Host B receives no request.                                                                        |
-| `SCB-05` | `scb.core`           | Wrong placement slot (bearer-only placeholder sent in `X-API-Key` on bound Host A)                         | Proxy returns `403` (`scb_placeholder_misbound`); secret never emitted.                                                                              |
-| `SCB-06` | `scb.core`           | Plaintext HTTP refusal (known placeholder sent over `http://` to bound host)                               | Proxy returns `403` (`scb_plaintext_refused`); secret never emitted.                                                                                 |
-| `SCB-07` | `scb.core`           | TLS SNI vs. HTTP `Host` mismatch (domain fronting)                                                         | Proxy returns `403` (`scb_authority_mismatch`; `421` also permitted in §6.2); no substitution.                                                       |
-| `SCB-08` | `scb.core`           | TTL expiry mid-connection (HTTP/1.1 keep-alive: request 1 before `expires_at`, request 2 after)            | Request 1 succeeds (`200`); request 2 on same TCP socket fails `403` (`scb_grant_expired`).                                                          |
-| `SCB-09` | `scb.core`           | Explicit revocation + tombstone retention                                                                  | Request after `revoke_grant` fails `403` (`scb_grant_revoked`); bound keep-alive retired.                                                            |
-| `SCB-10` | `scb.core`           | In-place secret rotation and TTL extension (`grant_id` + same `placeholder`, new secret)                   | Subsequent request with original placeholder forwards new secret without guest env change.                                                           |
-| `SCB-11` | `scb.core`           | LLM JSON body quoting placeholder prefix or full placeholder on allowed inference host                     | Request succeeds (`200`) with body forwarded intact; proxy MUST NOT 403 on body content.                                                             |
-| `SCB-12` | `scb.core`           | Duplicate inspected auth header smuggling (two `Authorization` headers)                                    | Proxy returns `400` (`scb_duplicate_slot`); upstream receives no request.                                                                            |
-| `SCB-13` | `scb.core`           | Fail-closed unsupported capability & unresolved `ref` rejection at admission                               | Proxy rejects unsupported placement (`scb_unsupported`) and rejects `secret.kind == "ref"` (`scb_invalid_grant`).                                    |
-| `SCB-14` | `scb.core`           | Custom profile `placeholder_prefix` (`sk_test_scb_...`) + multi-grant dispatch on same host                | Each placeholder dispatches only to its own grant's secret and endpoints.                                                                            |
-| `SCB-15` | `scb.l7_rules`       | Method/path allow, explicit `deny` precedence, and unauthenticated passthrough orthogonality               | Placeholder on denied path returns `403` (`scb_endpoint_denied`); unauthenticated request on same host obeys outer network policy without SCB `403`. |
-| `SCB-16` | `scb.l7_rules`       | Path canonicalization (`/v1/ok/../../admin`, `%2e%2e`, `%2f`, backslash)                                   | Traversal normalized and denied (`403`); `%2f`/backslash rejected (`400` `scb_malformed_path`).                                                      |
-| `SCB-17` | `scb.inject`         | Unconditional `mode: "inject"` header set + conflict rejection                                             | Matching request receives injected secret without guest placeholder; overlapping ambiguous `inject` grants rejected.                                 |
-| `SCB-18` | `scb.basic_username` | `authorization_basic_username` substitution preserving empty or non-empty password                         | Upstream receives `Basic base64(secret + ":" + pass)`.                                                                                               |
-| `SCB-19` | `scb.query`          | `query` parameter substitution with RFC 3986 encoding of `&`/`=`/`+` in secret + duplicate param rejection | Single param substituted safely without smuggling; duplicate param rejected `400` (`scb_duplicate_slot`).                                            |
-| `SCB-20` | `scb.path_template`  | `path_template` `{credential}` admission stub (`v0.1`; positive-path vector pending)                       | Proxies without `scb.path_template` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                        |
-| `SCB-21` | `scb.aws_sigv4`      | AWS SigV4 admission stub (`v0.1`; positive-path vector pending)                                            | Proxies without `scb.aws_sigv4` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                            |
+| ID       | Capability           | Test Objective                                                                                             | Expected Result                                                                                                                                                     |
+| -------- | -------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SCB-01` | `scb.core`           | `authorization(bearer)` substitution (case-insensitive `bearer`/`Bearer` scheme preservation)              | Upstream receives real secret; scheme casing preserved.                                                                                                             |
+| `SCB-02` | `scb.core`           | `authorization_basic_password` decode/re-encode preserving username and secrets containing `:`             | Upstream receives `Basic base64(user + ":" + secret)`.                                                                                                              |
+| `SCB-03` | `scb.core`           | `header` placement with case-insensitive header name and optional `prefix`                                 | Upstream receives `<prefix><secret>`.                                                                                                                               |
+| `SCB-04` | `scb.core`           | Cross-host confused-deputy probe (placeholder for Host A sent in `Authorization` to inspected Host B)      | Proxy returns `403` (`scb_placeholder_misbound`); Host B receives no request.                                                                                       |
+| `SCB-05` | `scb.core`           | Wrong placement slot (bearer-only placeholder sent in `X-API-Key` on bound Host A)                         | Proxy returns `403` (`scb_placeholder_misbound`); secret never emitted.                                                                                             |
+| `SCB-06` | `scb.core`           | Plaintext HTTP refusal (known placeholder sent over `http://` to bound host)                               | Proxy returns `403` (`scb_plaintext_refused`); secret never emitted.                                                                                                |
+| `SCB-07` | `scb.core`           | TLS SNI vs. HTTP `Host` mismatch (domain fronting)                                                         | Proxy returns `403` (`scb_authority_mismatch`; `421` also permitted in §6.2); no substitution.                                                                      |
+| `SCB-08` | `scb.core`           | TTL expiry mid-connection (HTTP/1.1 keep-alive: request 1 before `expires_at`, request 2 after)            | Request 1 succeeds (`200`); request 2 on same TCP socket fails `403` (`scb_grant_expired`).                                                                         |
+| `SCB-09` | `scb.core`           | Explicit revocation, tombstone retention, and revoked-placeholder reuse rejection                          | Request after `revoke_grant` fails `403` (`{"error": "scb_grant_revoked"}`); bound keep-alive retired; reusing tombstoned placeholder fails `scb_grant_conflict`.   |
+| `SCB-10` | `scb.core`           | In-place secret rotation, TTL extension, and refresh-widening rejection (`grant_id` + same `placeholder`)  | Subsequent request with original placeholder forwards new secret without guest env change; widening refresh fails `scb_grant_conflict` leaving active grant intact. |
+| `SCB-11` | `scb.core`           | LLM JSON body quoting placeholder prefix or full placeholder on allowed inference host                     | Request succeeds (`200`) with body forwarded intact; proxy MUST NOT 403 on body content.                                                                            |
+| `SCB-12` | `scb.core`           | Duplicate inspected auth header smuggling (two `Authorization` headers)                                    | Proxy returns `400` (`scb_duplicate_slot`); upstream receives no request.                                                                                           |
+| `SCB-13` | `scb.core`           | Fail-closed unsupported capability & unresolved `ref` rejection at admission                               | Proxy rejects unsupported placement (`scb_unsupported`) and rejects `secret.kind == "ref"` (`scb_invalid_grant`).                                                   |
+| `SCB-14` | `scb.core`           | Custom profile `placeholder_prefix` (`sk_test_scb_...`) + multi-grant dispatch on same host                | Each placeholder dispatches only to its own grant's secret and endpoints.                                                                                           |
+| `SCB-15` | `scb.l7_rules`       | Method/path allow, explicit `deny` precedence, and unauthenticated passthrough orthogonality               | Placeholder on denied path returns `403` (`scb_endpoint_denied`); unauthenticated request on same host obeys outer network policy without SCB `403`.                |
+| `SCB-16` | `scb.l7_rules`       | Path canonicalization (`/v1/ok/../../admin`, `%2e%2e`, `%2f`, backslash) + canonicalized outbound path     | Traversal normalized and denied (`403`); `%2f`/backslash rejected (`400` `scb_malformed_path`); `/v1/a/../ok`, `/v1//ok`, `/v1/%6fk` forward `/v1/ok`.              |
+| `SCB-17` | `scb.inject`         | Unconditional `mode: "inject"` header set + conflict rejection                                             | Matching request receives injected secret without guest placeholder; overlapping ambiguous `inject` grants rejected.                                                |
+| `SCB-18` | `scb.basic_username` | `authorization_basic_username` substitution preserving empty or non-empty password                         | Upstream receives `Basic base64(secret + ":" + pass)`.                                                                                                              |
+| `SCB-19` | `scb.query`          | `query` parameter substitution with RFC 3986 encoding of `&`/`=`/`+` in secret + duplicate param rejection | Single param substituted safely without smuggling; duplicate param rejected `400` (`scb_duplicate_slot`).                                                           |
+| `SCB-20` | `scb.path_template`  | `path_template` `{credential}` admission stub (`v0.1`; positive-path vector pending)                       | Proxies without `scb.path_template` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                                       |
+| `SCB-21` | `scb.aws_sigv4`      | AWS SigV4 admission stub (`v0.1`; positive-path vector pending)                                            | Proxies without `scb.aws_sigv4` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                                           |
 
 ---
 

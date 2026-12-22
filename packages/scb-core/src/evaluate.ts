@@ -21,6 +21,10 @@ import type {
   ScbHttpRule,
   ScbPlacement,
   ScbRawHeader,
+  ScbSessionTombstone,
+  ValidateInPlaceRefreshOptions,
+  ValidateInPlaceRefreshResult,
+  ValidateOwnerReplaceResult,
 } from "./types.ts";
 
 export const DEFAULT_EVALUATOR_CAPABILITIES: readonly ScbCapability[] = [
@@ -1108,12 +1112,16 @@ export function evaluateScbHttpRequest(
     }
 
     // Endpoint check (§6.5 Step 3, SCB-04).
-    const matchingEndpoint = owner.grant.profile.endpoints.find(
+    // Valid profiles cannot contain overlapping endpoints for the same
+    // credential (§4.2.3); collecting all matches and requiring every matching
+    // endpoint to authorize ensures defense-in-depth fail-closed evaluation even
+    // if an unvalidated grant reaches the evaluator directly.
+    const matchingEndpoints = owner.grant.profile.endpoints.filter(
       (ep) =>
         endpointMatchesRequest(ep, reqHost, reqPort) &&
         endpointAuthorizesCredential(ep, owner.credential.id),
     );
-    if (!matchingEndpoint) {
+    if (matchingEndpoints.length === 0) {
       return reject(
         403,
         "scb_placeholder_misbound",
@@ -1152,21 +1160,29 @@ export function evaluateScbHttpRequest(
       );
     }
 
-    // L7 rule check (§6.4, SCB-15, SCB-16).
-    if (matchingEndpoint.rules && matchingEndpoint.rules.length > 0) {
-      if (!caps.has("scb.l7_rules")) {
-        return reject(
-          403,
-          "scb_endpoint_denied",
-          "scb.l7_rules capability is not enabled",
-        );
-      }
-      if (!evaluateEndpointRules(matchingEndpoint.rules, request.method, canonicalPath)) {
-        return reject(
-          403,
-          "scb_endpoint_denied",
-          `request ${request.method} ${canonicalPath} denied by endpoint rules`,
-        );
+    // L7 rule check (§6.4, SCB-15, SCB-16): every matching endpoint must authorize.
+    for (const matchingEndpoint of matchingEndpoints) {
+      if (matchingEndpoint.rules && matchingEndpoint.rules.length > 0) {
+        if (!caps.has("scb.l7_rules")) {
+          return reject(
+            403,
+            "scb_endpoint_denied",
+            "scb.l7_rules capability is not enabled",
+          );
+        }
+        if (
+          !evaluateEndpointRules(
+            matchingEndpoint.rules,
+            request.method,
+            canonicalPath,
+          )
+        ) {
+          return reject(
+            403,
+            "scb_endpoint_denied",
+            `request ${request.method} ${canonicalPath} denied by endpoint rules`,
+          );
+        }
       }
     }
 
@@ -1247,8 +1263,14 @@ export function evaluateScbHttpRequest(
   }
 
   // Step 4: Evaluate mode: "inject" grants (§6.5 Step 4, SCB-17).
-  const injectHeadersToSet = new Map<string, { wireName: string; value: string; grantId: string }>();
-  const injectQueryToSet = new Map<string, { encodedValue: string; grantId: string }>();
+  const injectHeadersToSet = new Map<
+    string,
+    { wireName: string; value: string; grantId: string; credId: string }
+  >();
+  const injectQueryToSet = new Map<
+    string,
+    { encodedValue: string; grantId: string; credId: string }
+  >();
 
   if (scheme === "https" && caps.has("scb.inject")) {
     for (const grant of activeGrants) {
@@ -1261,82 +1283,103 @@ export function evaluateScbHttpRequest(
         continue;
       }
 
-      for (const endpoint of grant.profile.endpoints) {
-        if (!endpointMatchesRequest(endpoint, reqHost, reqPort)) {
+      // Evaluate per credential using fail-closed conjunction across all
+      // matching endpoints so a deny rule on one endpoint can never be
+      // bypassed by another overlapping endpoint even on an unvalidated grant.
+      for (const cred of grant.profile.credentials) {
+        const binding = grant.bindings[cred.id];
+        if (!binding || binding.secret.kind !== "inline") {
           continue;
         }
-        if (endpoint.rules && endpoint.rules.length > 0) {
-          if (!caps.has("scb.l7_rules")) {
-            continue;
-          }
-          if (!evaluateEndpointRules(endpoint.rules, request.method, canonicalPath)) {
-            continue;
+        const placement = cred.placements[0];
+        if (!placement) {
+          continue;
+        }
+        const matchingEndpoints = grant.profile.endpoints.filter(
+          (ep) =>
+            endpointMatchesRequest(ep, reqHost, reqPort) &&
+            endpointAuthorizesCredential(ep, cred.id),
+        );
+        if (matchingEndpoints.length === 0) {
+          continue;
+        }
+        let authorized = true;
+        for (const ep of matchingEndpoints) {
+          if (ep.rules && ep.rules.length > 0) {
+            if (
+              !caps.has("scb.l7_rules") ||
+              !evaluateEndpointRules(ep.rules, request.method, canonicalPath)
+            ) {
+              authorized = false;
+              break;
+            }
           }
         }
+        if (!authorized) {
+          continue;
+        }
 
-        for (const cred of grant.profile.credentials) {
-          if (!endpointAuthorizesCredential(endpoint, cred.id)) {
-            continue;
+        if (placement.kind === "authorization") {
+          const wireScheme =
+            placement.scheme.toLowerCase() === "bearer"
+              ? "Bearer"
+              : placement.scheme;
+          const prev = injectHeadersToSet.get("authorization");
+          if (
+            prev &&
+            (prev.grantId !== grant.grant_id || prev.credId !== cred.id)
+          ) {
+            return reject(
+              403,
+              "scb_grant_conflict",
+              `conflicting inject grants "${prev.grantId}" and "${grant.grant_id}" on Authorization`,
+            );
           }
-          const binding = grant.bindings[cred.id];
-          if (!binding || binding.secret.kind !== "inline") {
-            continue;
+          injectHeadersToSet.set("authorization", {
+            wireName: "Authorization",
+            value: `${wireScheme} ${binding.secret.value}`,
+            grantId: grant.grant_id,
+            credId: cred.id,
+          });
+          matchedGrantIds.add(grant.grant_id);
+        } else if (placement.kind === "header") {
+          const lower = placement.name.toLowerCase();
+          const prev = injectHeadersToSet.get(lower);
+          if (
+            prev &&
+            (prev.grantId !== grant.grant_id || prev.credId !== cred.id)
+          ) {
+            return reject(
+              403,
+              "scb_grant_conflict",
+              `conflicting inject grants "${prev.grantId}" and "${grant.grant_id}" on header "${placement.name}"`,
+            );
           }
-          const placement = cred.placements[0];
-          if (!placement) {
-            continue;
+          injectHeadersToSet.set(lower, {
+            wireName: placement.name,
+            value: `${placement.prefix ?? ""}${binding.secret.value}`,
+            grantId: grant.grant_id,
+            credId: cred.id,
+          });
+          matchedGrantIds.add(grant.grant_id);
+        } else if (placement.kind === "query" && caps.has("scb.query")) {
+          const prev = injectQueryToSet.get(placement.param);
+          if (
+            prev &&
+            (prev.grantId !== grant.grant_id || prev.credId !== cred.id)
+          ) {
+            return reject(
+              403,
+              "scb_grant_conflict",
+              `conflicting inject grants "${prev.grantId}" and "${grant.grant_id}" on query param "${placement.param}"`,
+            );
           }
-
-          if (placement.kind === "authorization") {
-            const wireScheme =
-              placement.scheme.toLowerCase() === "bearer"
-                ? "Bearer"
-                : placement.scheme;
-            const prev = injectHeadersToSet.get("authorization");
-            if (prev && prev.grantId !== grant.grant_id) {
-              return reject(
-                403,
-                "scb_grant_conflict",
-                `conflicting inject grants "${prev.grantId}" and "${grant.grant_id}" on Authorization`,
-              );
-            }
-            injectHeadersToSet.set("authorization", {
-              wireName: "Authorization",
-              value: `${wireScheme} ${binding.secret.value}`,
-              grantId: grant.grant_id,
-            });
-            matchedGrantIds.add(grant.grant_id);
-          } else if (placement.kind === "header") {
-            const lower = placement.name.toLowerCase();
-            const prev = injectHeadersToSet.get(lower);
-            if (prev && prev.grantId !== grant.grant_id) {
-              return reject(
-                403,
-                "scb_grant_conflict",
-                `conflicting inject grants "${prev.grantId}" and "${grant.grant_id}" on header "${placement.name}"`,
-              );
-            }
-            injectHeadersToSet.set(lower, {
-              wireName: placement.name,
-              value: `${placement.prefix ?? ""}${binding.secret.value}`,
-              grantId: grant.grant_id,
-            });
-            matchedGrantIds.add(grant.grant_id);
-          } else if (placement.kind === "query" && caps.has("scb.query")) {
-            const prev = injectQueryToSet.get(placement.param);
-            if (prev && prev.grantId !== grant.grant_id) {
-              return reject(
-                403,
-                "scb_grant_conflict",
-                `conflicting inject grants "${prev.grantId}" and "${grant.grant_id}" on query param "${placement.param}"`,
-              );
-            }
-            injectQueryToSet.set(placement.param, {
-              encodedValue: rfc3986PercentEncode(binding.secret.value),
-              grantId: grant.grant_id,
-            });
-            matchedGrantIds.add(grant.grant_id);
-          }
+          injectQueryToSet.set(placement.param, {
+            encodedValue: rfc3986PercentEncode(binding.secret.value),
+            grantId: grant.grant_id,
+            credId: cred.id,
+          });
+          matchedGrantIds.add(grant.grant_id);
         }
       }
     }
@@ -1512,20 +1555,89 @@ function placementCanonicalKey(p: ScbPlacement): string {
   }
 }
 
+function collectGrantPlaceholders(grant: ScbGrant): string[] {
+  const out: string[] = [];
+  for (const binding of Object.values(grant.bindings)) {
+    if (binding?.placeholder) {
+      out.push(binding.placeholder);
+    }
+  }
+  return out;
+}
+
+function findProfileEndpointOverlap(grant: ScbGrant): string | null {
+  const eps = grant.profile.endpoints;
+  for (let i = 0; i < eps.length; i += 1) {
+    const epA = eps[i]!;
+    const portA = epA.port ?? 443;
+    const credsA = endpointAuthorizedCredentialIds(epA, grant);
+    for (let j = i + 1; j < eps.length; j += 1) {
+      const epB = eps[j]!;
+      const portB = epB.port ?? 443;
+      if (portA !== portB || !hostsOverlap(epA.host, epB.host)) {
+        continue;
+      }
+      const credsB = endpointAuthorizedCredentialIds(epB, grant);
+      for (const cid of credsB) {
+        if (credsA.has(cid)) {
+          return `grant "${grant.grant_id}" declares overlapping endpoints "${epA.host}:${portA}" and "${epB.host}:${portB}" authorizing credential "${cid}" (§4.2.3)`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
- * Checks SCB v0.1 §7.2 in-place refresh invariants when replacing an existing
- * active grant with a new version sharing the same `grant_id`:
- * - Mode and all bound placeholders MUST remain identical.
- * - Credential placements MUST NOT widen.
+ * Checks SCB v0.1 §7.2 automated **In-Place Refresh** invariants when rotating
+ * a secret or extending TTL on an existing active grant sharing `grant_id`:
+ * - Requires an existing active grant (`existing !== null`); automated Refresh
+ *   MUST NOT revive a previously revoked `grant_id` (placeholder or inject).
+ * - Mode and all bound placeholders MUST remain identical and MUST NOT collide
+ *   with any tombstoned placeholder.
+ * - Credential placements MUST NOT widen, and `next` MUST NOT declare
+ *   overlapping endpoints authorizing the same credential on the same port.
  * - Endpoints, authorized credentials per endpoint, and L7 rules MUST NOT widen
  *   (every refreshed endpoint must be covered by an existing endpoint on the
- *   same port with non-widening host pattern, credential subset, and L7 rules).
+ *   same port and satisfy non-widening L7 rules against every overlapping
+ *   existing endpoint).
  */
 export function validateScbInPlaceRefresh(
-  existing: ScbGrant,
+  existing: ScbGrant | null,
   next: ScbGrant,
-): { readonly ok: true } | { readonly ok: false; readonly reasons: string[] } {
+  options: ValidateInPlaceRefreshOptions = {},
+): ValidateInPlaceRefreshResult {
   const reasons: string[] = [];
+  const tombstones = options.tombstones ?? [];
+  const tombstonedPlaceholders = new Set(
+    tombstones.flatMap((t) => t.placeholders),
+  );
+
+  for (const ph of collectGrantPlaceholders(next)) {
+    if (tombstonedPlaceholders.has(ph)) {
+      reasons.push(
+        `in-place refresh cannot reuse permanently tombstoned placeholder on grant "${next.grant_id}" (§7.2)`,
+      );
+      break;
+    }
+  }
+
+  if (existing === null) {
+    const wasRevoked = tombstones.some(
+      (t) => t.reason === "revoked" && t.grantId === next.grant_id,
+    );
+    if (wasRevoked) {
+      reasons.push(
+        `in-place refresh cannot revive previously revoked grant "${next.grant_id}" (§7.2)`,
+      );
+    } else {
+      reasons.push(
+        `in-place refresh requires an existing active grant for "${next.grant_id}" (§7.2)`,
+      );
+    }
+    return { ok: false, error: "scb_grant_conflict", reasons };
+  }
+
   const existingMode = existing.mode ?? "placeholder";
   const nextMode = next.mode ?? "placeholder";
 
@@ -1581,11 +1693,19 @@ export function validateScbInPlaceRefresh(
     }
   }
 
-  for (let nextIdx = 0; nextIdx < next.profile.endpoints.length; nextIdx += 1) {
-    const nextEp = next.profile.endpoints[nextIdx]!;
+  const nextOverlap = findProfileEndpointOverlap(next);
+  if (nextOverlap !== null) {
+    reasons.push(nextOverlap);
+  }
+
+  // Because overlapping endpoints within a single profile are rejected at
+  // admission (§4.2.3), each (port, credential) endpoint is directly covered
+  // without first-match shadow analysis. Checking both coverage and all
+  // overlapping existing endpoints keeps refresh sound in both placeholder and
+  // inject modes even if an unvalidated existing grant is passed.
+  for (const nextEp of next.profile.endpoints) {
     const nextPort = nextEp.port ?? 443;
     const nextCreds = endpointAuthorizedCredentialIds(nextEp, next);
-    const earlierNextEps = next.profile.endpoints.slice(0, nextIdx);
 
     for (const credId of nextCreds) {
       const oldEpsForCred = existing.profile.endpoints.filter(
@@ -1594,68 +1714,133 @@ export function validateScbInPlaceRefresh(
           endpointAuthorizedCredentialIds(oldEp, existing).has(credId),
       );
 
-      if (nextMode === "inject") {
-        // Inject enforcement evaluates EVERY matching endpoint (union semantics),
-        // so earlier endpoints never shadow later ones: every refreshed endpoint
-        // must itself be directly covered by an existing endpoint without widening.
-        const covered = oldEpsForCred.some(
-          (oldEp) =>
-            hostPatternCovers(oldEp.host, nextEp.host) &&
-            rulesDoNotWiden(oldEp.rules, nextEp.rules),
-        );
-        if (!covered) {
-          reasons.push(
-            `in-place refresh cannot widen inject endpoint "${nextEp.host}:${nextPort}" or its L7 rules for credential "${credId}" beyond existing grant (§7.2)`,
-          );
-        }
-        continue;
-      }
-
-      const firstCoveringIdx = oldEpsForCred.findIndex((oldEp) =>
+      const covered = oldEpsForCred.some((oldEp) =>
         hostPatternCovers(oldEp.host, nextEp.host),
       );
-      if (firstCoveringIdx === -1) {
+      if (!covered) {
         reasons.push(
           `in-place refresh cannot widen endpoint "${nextEp.host}:${nextPort}" or authorize credential "${credId}" beyond existing grant (§7.2)`,
         );
         continue;
       }
 
-      // Placeholder enforcement selects the first matching endpoint. Check the
-      // covering endpoint directly (no shadowing exemption for redundant
-      // permissive duplicates) AND every earlier overlapping existing endpoint
-      // up to firstCoveringIdx so removing or reordering a restrictive endpoint
-      // cannot expose previously denied paths under a later permissive endpoint.
-      const coveringEp = oldEpsForCred[firstCoveringIdx]!;
-      let widened = !rulesDoNotWiden(coveringEp.rules, nextEp.rules);
-      if (!widened) {
-        for (let m = 0; m < firstCoveringIdx; m += 1) {
-          const oldEp = oldEpsForCred[m]!;
-          if (!hostsOverlap(oldEp.host, nextEp.host)) {
-            continue;
-          }
-          if (rulesDoNotWiden(oldEp.rules, nextEp.rules)) {
-            continue;
-          }
-          const stillShadowedInNext = earlierNextEps.some(
-            (earlierEp) =>
-              (earlierEp.port ?? 443) === nextPort &&
-              endpointAuthorizedCredentialIds(earlierEp, next).has(credId) &&
-              hostPatternCovers(earlierEp.host, oldEp.host),
-          );
-          if (!stillShadowedInNext) {
-            widened = true;
-            break;
-          }
-        }
-      }
-      if (widened) {
+      const overlappingOld = oldEpsForCred.filter((oldEp) =>
+        hostsOverlap(oldEp.host, nextEp.host),
+      );
+      const rulesSafe = overlappingOld.every((oldEp) =>
+        rulesDoNotWiden(oldEp.rules, nextEp.rules),
+      );
+      if (!rulesSafe) {
         reasons.push(
-          `in-place refresh cannot widen effective L7 rules on "${nextEp.host}:${nextPort}" for credential "${credId}" by modifying, removing, or reordering overlapping endpoints (§7.2)`,
+          `in-place refresh cannot widen L7 rules on "${nextEp.host}:${nextPort}" for credential "${credId}" beyond existing grant (§7.2)`,
         );
       }
     }
   }
 
-  return reasons.length > 0 ? { ok: false, reasons } : { ok: true };
+  return reasons.length > 0
+    ? { ok: false, error: "scb_grant_conflict", reasons }
+    : { ok: true };
+}
+
+/**
+ * Checks SCB v0.1 §7.2 explicit authenticated **Owner Replace** invariants when
+ * replacing a sandbox session's declarative grant set:
+ * - Revoked/tombstoned placeholders remain permanently tombstoned (`403`) for
+ *   the session lifetime and MUST NEVER be reused under any grant_id.
+ * - A previously revoked `grant_id` MAY be re-applied ONLY with newly minted
+ *   placeholder(s) distinct from all active and tombstoned placeholders (or in
+ *   `mode: "inject"` after prior connections were retired on revocation), while
+ *   retaining all prior tombstoned placeholders.
+ * - If an active `grant_id` retains any existing placeholder, it is treated as
+ *   an in-place refresh and MUST obey §7.2 no-widening rules; if replaced with
+ *   fresh placeholder(s) (or removed), the old placeholder(s) are tombstoned
+ *   and prior connections tagged with that `grant_id` must be retired.
+ */
+export function validateScbOwnerReplace(
+  existingGrants: readonly ScbGrant[],
+  nextGrants: readonly ScbGrant[],
+  tombstones: readonly ScbSessionTombstone[] = [],
+): ValidateOwnerReplaceResult {
+  const reasons: string[] = [];
+  const tombstonedPlaceholders = new Set(
+    tombstones.flatMap((t) => t.placeholders),
+  );
+  const existingById = new Map(existingGrants.map((g) => [g.grant_id, g]));
+  const newlyTombstoned: ScbSessionTombstone[] = [];
+  const retireGrantIds = new Set<string>();
+
+  for (const nextGrant of nextGrants) {
+    const overlap = findProfileEndpointOverlap(nextGrant);
+    if (overlap !== null) {
+      reasons.push(overlap);
+    }
+
+    const nextPlaceholders = collectGrantPlaceholders(nextGrant);
+    for (const ph of nextPlaceholders) {
+      if (tombstonedPlaceholders.has(ph)) {
+        reasons.push(
+          `owner replace cannot reuse permanently tombstoned placeholder on grant "${nextGrant.grant_id}" (§7.2)`,
+        );
+        break;
+      }
+    }
+
+    const prev = existingById.get(nextGrant.grant_id);
+    if (prev) {
+      const prevPlaceholders = collectGrantPlaceholders(prev);
+      const prevPhSet = new Set(prevPlaceholders);
+      const retainsActivePlaceholder = nextPlaceholders.some((ph) =>
+        prevPhSet.has(ph),
+      );
+      if (retainsActivePlaceholder) {
+        const refresh = validateScbInPlaceRefresh(prev, nextGrant, {
+          tombstones,
+        });
+        if (!refresh.ok) {
+          reasons.push(...refresh.reasons);
+        }
+      } else {
+        if (prevPlaceholders.length > 0) {
+          newlyTombstoned.push({
+            grantId: prev.grant_id,
+            placeholders: prevPlaceholders,
+            reason: "revoked",
+          });
+          retireGrantIds.add(prev.grant_id);
+        } else {
+          // Both inject (or mode transition without prior placeholders): retire
+          // prior connections whenever the replacement is not a non-widening refresh.
+          const refresh = validateScbInPlaceRefresh(prev, nextGrant, {
+            tombstones,
+          });
+          if (!refresh.ok) {
+            retireGrantIds.add(prev.grant_id);
+          }
+        }
+      }
+    }
+  }
+
+  if (reasons.length > 0) {
+    return { ok: false, error: "scb_grant_conflict", reasons };
+  }
+
+  const nextIds = new Set(nextGrants.map((g) => g.grant_id));
+  for (const oldGrant of existingGrants) {
+    if (!nextIds.has(oldGrant.grant_id)) {
+      newlyTombstoned.push({
+        grantId: oldGrant.grant_id,
+        placeholders: collectGrantPlaceholders(oldGrant),
+        reason: "revoked",
+      });
+      retireGrantIds.add(oldGrant.grant_id);
+    }
+  }
+
+  return {
+    ok: true,
+    newlyTombstoned,
+    retireGrantIds: [...retireGrantIds].sort(),
+  };
 }

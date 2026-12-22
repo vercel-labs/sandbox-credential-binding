@@ -184,6 +184,37 @@ export type ScbHttpErrorCode =
   | "scb_grant_revoked"
   | "scb_grant_conflict";
 
+export type ScbUpstreamErrorCode = "scb_upstream_failed";
+
+export type ScbErrorCode =
+  | ScbAdmissionErrorCode
+  | ScbHttpErrorCode
+  | ScbUpstreamErrorCode;
+
+export type ValidateInPlaceRefreshOptions = {
+  readonly tombstones?: readonly ScbSessionTombstone[];
+};
+
+export type ValidateInPlaceRefreshResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: "scb_grant_conflict";
+      readonly reasons: string[];
+    };
+
+export type ValidateOwnerReplaceResult =
+  | {
+      readonly ok: true;
+      readonly newlyTombstoned: ScbSessionTombstone[];
+      readonly retireGrantIds: string[];
+    }
+  | {
+      readonly ok: false;
+      readonly error: "scb_grant_conflict";
+      readonly reasons: string[];
+    };
+
 export type ScbRawHeader = readonly [name: string, value: string];
 
 export type ScbSessionTombstone = {

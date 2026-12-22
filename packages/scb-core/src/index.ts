@@ -1,3 +1,21 @@
+export { renderScbGuestArtifacts } from "./binder.ts";
+
+export type {
+  ScbBindSessionOptions,
+  ScbBinderFailure,
+  ScbBinderMutationResult,
+  ScbGrantSummary,
+  ScbGuestArtifacts,
+  ScbGuestFile,
+  ScbPrepareOptions,
+  ScbPrepareResult,
+  ScbPreparedSession,
+  ScbRefreshGrantOptions,
+  ScbSessionBinder,
+  ScbSessionKey,
+  ScbSubstrateKind,
+} from "./binder.ts";
+
 export {
   DEFAULT_EVALUATOR_CAPABILITIES,
   canonicalizeRequestPath,

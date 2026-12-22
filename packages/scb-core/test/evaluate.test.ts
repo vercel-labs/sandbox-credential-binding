@@ -14,13 +14,57 @@ import {
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
   validateScbOwnerReplace,
+  type ScbCapability,
+  type ScbGrant,
+  type ScbGrantMode,
+  type ScbRawHeader,
+  type ScbSessionTombstone,
 } from "../src/index.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CONFORMANCE_DIR = path.resolve(__dirname, "../../../conformance/v0.1");
 const LIFECYCLE_CASES_PATH = path.join(CONFORMANCE_DIR, "lifecycle/cases.json");
 
-function materializeGrants(rawGrants, nowMs) {
+type RawFixtureGrant = Record<string, unknown> & {
+  expires_at_offset_sec?: number;
+  expires_at?: string | null;
+};
+
+type FixtureStep = {
+  action?: string;
+  advance_sec?: number;
+  grant_id?: string;
+  grant?: unknown;
+  grants?: RawFixtureGrant[];
+  expect_admission_error?: { code: string };
+  method?: string;
+  scheme?: string;
+  host?: string;
+  port?: number;
+  sni?: string;
+  target?: string;
+  headers?: Record<string, string>;
+  multi_headers?: Array<[string, string] | { name: string; value: string }>;
+  expect_connection_closed?: boolean;
+  expect?: {
+    ok?: boolean;
+    error?: string;
+    retire_grant_ids?: string[];
+    tombstoned_placeholders?: string[];
+    upstream_received?: boolean;
+    client_status?: number;
+    error_code?: string;
+    error_body?: Record<string, unknown>;
+    upstream_headers?: Record<string, string>;
+    upstream_headers_absent?: string[];
+    upstream_target?: string;
+  };
+};
+
+function materializeGrants(
+  rawGrants: readonly RawFixtureGrant[] | undefined,
+  nowMs: number,
+): RawFixtureGrant[] {
   return (rawGrants ?? []).map((raw) => {
     const copy = structuredClone(raw);
     if (typeof copy.expires_at_offset_sec === "number") {
@@ -33,9 +77,9 @@ function materializeGrants(rawGrants, nowMs) {
   });
 }
 
-function stepToRawHeaders(step) {
+function stepToRawHeaders(step: FixtureStep): ScbRawHeader[] {
   if (Array.isArray(step.multi_headers)) {
-    return step.multi_headers.map((entry) =>
+    return step.multi_headers.map((entry): ScbRawHeader =>
       Array.isArray(entry) ? [entry[0], entry[1]] : [entry.name, entry.value],
     );
   }
@@ -45,8 +89,8 @@ function stepToRawHeaders(step) {
   return [];
 }
 
-function getHeaderMap(rawHeaders) {
-  const map = new Map();
+function getHeaderMap(rawHeaders: readonly ScbRawHeader[]): Map<string, string> {
+  const map = new Map<string, string>();
   for (const [k, v] of rawHeaders) {
     map.set(k.toLowerCase(), v);
   }
@@ -67,7 +111,7 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
 
     it(`${fixture.id}: ${fixture.name}`, () => {
       let nowMs = Date.parse("2026-12-20T00:00:00.000Z");
-      const reqCaps = fixture.required_capabilities ?? [];
+      const reqCaps: ScbCapability[] = fixture.required_capabilities ?? [];
       const isSupportedByV1 = reqCaps.every((c) => supportedCaps.has(c));
 
       if (!isSupportedByV1) {
@@ -85,8 +129,8 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
         return;
       }
 
-      let activeGrants = [];
-      const tombstones = [];
+      let activeGrants: ScbGrant[] = [];
+      const tombstones: ScbSessionTombstone[] = [];
 
       if (Array.isArray(fixture.grants) && fixture.grants.length > 0) {
         const materialized = materializeGrants(fixture.grants, nowMs);
@@ -108,10 +152,10 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
       }
 
       for (let idx = 0; idx < (fixture.steps ?? []).length; idx += 1) {
-        const step = fixture.steps[idx];
+        const step: FixtureStep = fixture.steps[idx];
 
         if (step.action === "advance_clock") {
-          nowMs += step.advance_sec * 1000;
+          nowMs += (step.advance_sec ?? 0) * 1000;
           continue;
         }
 
@@ -120,7 +164,7 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
           assert.ok(target, `grant ${step.grant_id} not found for revoke`);
           const placeholders = Object.values(target.bindings)
             .map((b) => b.placeholder)
-            .filter(Boolean);
+            .filter((p): p is string => typeof p === "string");
           tombstones.push({
             grantId: target.grant_id,
             placeholders,
@@ -183,12 +227,12 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
         if (step.action === "request") {
           const decision = evaluateScbHttpRequest(
             {
-              method: step.method,
+              method: step.method!,
               scheme: step.scheme ?? "https",
-              host: step.host,
+              host: step.host!,
               port: step.port,
               sni: step.sni,
-              rawPath: step.target,
+              rawPath: step.target!,
               rawHeaders: stepToRawHeaders(step),
             },
             { grants: activeGrants, tombstones },
@@ -203,7 +247,7 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
             continue;
           }
 
-          const expect = step.expect;
+          const expect = step.expect!;
           if (expect.upstream_received === false) {
             assert.equal(
               decision.action,
@@ -249,7 +293,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   const expiresAt = new Date(nowMs + 300_000).toISOString();
 
   it("canonicalizes outbound path on rule-evaluated requests (§6.3 note)", () => {
-    const grant = {
+    const grant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-canon-out",
       expires_at: expiresAt,
@@ -294,7 +338,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   });
 
   it("rejects non-canonical Authorization whitespace carrying a known placeholder (§4.3.1)", () => {
-    const grant = {
+    const grant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-ws",
       expires_at: expiresAt,
@@ -335,7 +379,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   });
 
   it("rejects semicolon query smuggling and percent-encoded query param aliases (§4.3.5)", () => {
-    const grant = {
+    const grant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-qsmug",
       expires_at: expiresAt,
@@ -390,7 +434,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   });
 
   it("rejects malformed Base64 on Basic-bound endpoints (§4.3.2)", () => {
-    const grant = {
+    const grant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-basic",
       expires_at: expiresAt,
@@ -430,7 +474,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   });
 
   it("substitutes both username and password when Basic auth carries placeholders in both fields", () => {
-    const grant = {
+    const grant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-basic-both",
       expires_at: expiresAt,
@@ -484,7 +528,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   });
 
   it("validates §7.2 in-place refresh no-widening for endpoints, L7 rules, placements, and placeholder immutability", () => {
-    const base = {
+    const base: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-1",
       expires_at: expiresAt,
@@ -518,44 +562,44 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
     };
 
     const widenedHost = structuredClone(base);
-    widenedHost.profile.endpoints[0].host = "*.example.test";
+    widenedHost.profile.endpoints[0]!.host = "*.example.test";
     assert.equal(validateScbInPlaceRefresh(base, widenedHost).ok, false);
 
     const removedDeny = structuredClone(base);
-    removedDeny.profile.endpoints[0].rules = [
+    removedDeny.profile.endpoints[0]!.rules = [
       { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
     ];
     assert.equal(validateScbInPlaceRefresh(base, removedDeny).ok, false);
 
     const removedAllRules = structuredClone(base);
-    delete removedAllRules.profile.endpoints[0].rules;
+    delete removedAllRules.profile.endpoints[0]!.rules;
     assert.equal(validateScbInPlaceRefresh(base, removedAllRules).ok, false);
 
     const widenedAllow = structuredClone(base);
-    widenedAllow.profile.endpoints[0].rules = [
+    widenedAllow.profile.endpoints[0]!.rules = [
       { action: "allow", methods: ["GET", "POST"], paths: ["/v1/**"] },
       { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
     ];
     assert.equal(validateScbInPlaceRefresh(base, widenedAllow).ok, false);
 
     const addedPlacement = structuredClone(base);
-    addedPlacement.profile.credentials[0].placements.push({
+    addedPlacement.profile.credentials[0]!.placements.push({
       kind: "header",
       name: "X-API-Key",
     });
     assert.equal(validateScbInPlaceRefresh(base, addedPlacement).ok, false);
 
     const changedPh = structuredClone(base);
-    changedPh.bindings.token.placeholder = "scb_ph_v1_refreshDifferentToken02";
+    changedPh.bindings.token!.placeholder = "scb_ph_v1_refreshDifferentToken02";
     assert.equal(validateScbInPlaceRefresh(base, changedPh).ok, false);
 
     // Same rules or adding an extra deny rule is allowed.
     const rotated = structuredClone(base);
-    rotated.bindings.token.secret.value = "real-secret-beta";
+    rotated.bindings.token!.secret = { kind: "inline", value: "real-secret-beta" };
     assert.equal(validateScbInPlaceRefresh(base, rotated).ok, true);
 
     const narrowedWithExtraDeny = structuredClone(rotated);
-    narrowedWithExtraDeny.profile.endpoints[0].rules.push({
+    narrowedWithExtraDeny.profile.endpoints[0]!.rules!.push({
       action: "deny",
       methods: ["GET"],
       paths: ["/v1/secrets/**"],
@@ -625,7 +669,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
 
     // Appending an unrestricted duplicate behind a restrictive endpoint MUST
     // fail for both inject grants and placeholder grants.
-    const injectBase = {
+    const injectBase: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-inject-1",
       expires_at: expiresAt,
@@ -669,7 +713,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
       tombstones: [
         {
           grantId: base.grant_id,
-          placeholders: [base.bindings.token.placeholder],
+          placeholders: [base.bindings.token!.placeholder!],
           reason: "revoked",
         },
       ],
@@ -691,22 +735,22 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
   });
 
   it("evaluateScbHttpRequest fails closed on deny rules even if given unvalidated overlapping endpoints (defense in depth)", () => {
-    for (const mode of ["placeholder", "inject"]) {
-      for (const order of ["wildcard-first", "exact-first"]) {
+    for (const mode of ["placeholder", "inject"] as const satisfies readonly ScbGrantMode[]) {
+      for (const order of ["wildcard-first", "exact-first"] as const) {
         const wildcardEp = {
           host: "*.example.test",
           port: 443,
-          rules: [{ action: "allow", methods: ["GET"], paths: ["/v1/**"] }],
+          rules: [{ action: "allow" as const, methods: ["GET"], paths: ["/v1/**"] }],
         };
         const exactDenyEp = {
           host: "api.example.test",
           port: 443,
           rules: [
-            { action: "allow", methods: ["GET"], paths: ["/v1/**"] },
-            { action: "deny", methods: ["GET"], paths: ["/v1/admin/**"] },
+            { action: "allow" as const, methods: ["GET"], paths: ["/v1/**"] },
+            { action: "deny" as const, methods: ["GET"], paths: ["/v1/admin/**"] },
           ],
         };
-        const grant = {
+        const grant: ScbGrant = {
           spec_version: "0.1",
           grant_id: `gr-overlap-${mode}-${order}`,
           expires_at: expiresAt,
@@ -738,7 +782,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
           },
         };
 
-        const rawHeaders =
+        const rawHeaders: readonly ScbRawHeader[] =
           mode === "placeholder"
             ? [["Authorization", "Bearer scb_ph_v1_overlapDefenseToken00001"]]
             : [];
@@ -874,7 +918,7 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
 
   it("tombstones fail closed over active grants if a placeholder ever appears in both (defense in depth)", () => {
     const ph = "scb_ph_v1_tombstonePrecedence0000001";
-    const grant = {
+    const grant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-tomb-precedence",
       mode: "placeholder",
@@ -940,11 +984,11 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
         true,
         `${testCase.id}: initial grants failed validation: ${JSON.stringify(initBatch)}`,
       );
-      let activeGrants = initBatch.grants;
-      const tombstones = [];
+      let activeGrants: ScbGrant[] = initBatch.grants;
+      const tombstones: ScbSessionTombstone[] = [];
 
       for (let idx = 0; idx < testCase.steps.length; idx += 1) {
-        const step = testCase.steps[idx];
+        const step: FixtureStep = testCase.steps[idx];
 
         if (step.action === "revoke_grant") {
           const target = activeGrants.find((g) => g.grant_id === step.grant_id);
@@ -953,7 +997,7 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
             grantId: target.grant_id,
             placeholders: Object.values(target.bindings)
               .map((b) => b.placeholder)
-              .filter(Boolean),
+              .filter((p): p is string => typeof p === "string"),
             reason: "revoked",
           });
           activeGrants = activeGrants.filter((g) => g.grant_id !== step.grant_id);
@@ -972,7 +1016,7 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
           const refresh = validateScbInPlaceRefresh(existing, validated.grant, {
             tombstones,
           });
-          if (step.expect.ok) {
+          if (step.expect?.ok) {
             assert.equal(
               refresh.ok,
               true,
@@ -989,13 +1033,13 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
             activeGrants = batch.grants;
           } else {
             assert.equal(refresh.ok, false, `${testCase.id} step ${idx}: expected refresh failure`);
-            assert.equal(refresh.error, step.expect.error);
+            assert.equal(refresh.error, step.expect?.error);
           }
           continue;
         }
 
         if (step.action === "owner_replace_grants") {
-          const batch = validateScbGrantBatch(step.grants, {
+          const batch = validateScbGrantBatch(step.grants ?? [], {
             allowNonExpiring: false,
             requirePlaceholders: true,
           });
@@ -1005,7 +1049,7 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
             batch.grants,
             tombstones,
           );
-          if (step.expect.ok) {
+          if (step.expect?.ok) {
             assert.equal(
               replace.ok,
               true,
@@ -1031,7 +1075,7 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
               false,
               `${testCase.id} step ${idx}: expected owner replace failure`,
             );
-            assert.equal(replace.error, step.expect.error);
+            assert.equal(replace.error, step.expect?.error);
           }
           continue;
         }
@@ -1039,18 +1083,18 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
         if (step.action === "request") {
           const decision = evaluateScbHttpRequest(
             {
-              method: step.method,
+              method: step.method!,
               scheme: step.scheme ?? "https",
-              host: step.host,
+              host: step.host!,
               port: step.port,
               sni: step.sni,
-              rawPath: step.target,
+              rawPath: step.target!,
               rawHeaders: stepToRawHeaders(step),
             },
             { grants: activeGrants, tombstones },
             { nowMs },
           );
-          const expect = step.expect;
+          const expect = step.expect!;
           if (expect.upstream_received === false) {
             assert.equal(decision.action, "reject");
             assert.equal(decision.status, expect.client_status);

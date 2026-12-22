@@ -54,21 +54,41 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Typecheck scb-core
+      - name: Typecheck & build scb-core
         working-directory: .
-        run: ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.json --noEmit
+        run: |
+          ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.test.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.build.json
 
-      - name: Test scb-core (JSON Schemas + admission corpus)
+      - name: Test scb-core (JSON Schemas + admission corpus + evaluator + binder)
         working-directory: packages/scb-core
-        run: node --test test/*.test.mjs
+        run: node --test test/*.test.ts
 
-      - name: Typecheck vercel-sandbox-adapter
+      - name: Link local @scb/core & typecheck/build vercel-sandbox-adapter
         working-directory: .
-        run: ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.json --noEmit
+        run: |
+          pnpm --dir packages/vercel-sandbox-adapter install --no-lockfile
+          ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.test.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.build.json
 
       - name: Test vercel-sandbox-adapter
         working-directory: packages/vercel-sandbox-adapter
-        run: node --test test/*.test.mjs
+        run: node --test test/*.test.ts
+
+      - name: Smoke-test emitted package builds
+        working-directory: .
+        run: |
+          node --input-type=module -e '
+            import * as core from "./packages/scb-core/dist/index.js";
+            import * as adapter from "./packages/vercel-sandbox-adapter/dist/index.js";
+            import * as proxy from "./packages/vercel-sandbox-adapter/dist/proxy/index.js";
+            if (typeof core.renderScbGuestArtifacts !== "function") throw new Error("missing renderScbGuestArtifacts");
+            if (typeof adapter.createForwardedScbBinder !== "function") throw new Error("missing createForwardedScbBinder");
+            if (typeof proxy.createVercelSandboxNodeHandler !== "function") throw new Error("missing createVercelSandboxNodeHandler");
+            console.log("Verified compiled dist builds for @scb/core and @scb/vercel-sandbox-adapter.");
+          '
 
       - name: Typecheck & test RFC sync script
         working-directory: .

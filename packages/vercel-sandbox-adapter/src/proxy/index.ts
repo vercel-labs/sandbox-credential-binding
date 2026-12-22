@@ -23,6 +23,7 @@ export type {
   OidcVerifierOptions,
   OidcVerifyResult,
   SandboxOidcVerifier,
+  ScbMutableSessionGrantStore,
   ScbRawHeader,
   ScbSandboxSessionKey,
   ScbSessionGrantStore,

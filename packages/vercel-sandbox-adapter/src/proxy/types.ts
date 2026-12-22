@@ -4,43 +4,28 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Readable } from "node:stream";
 import type {
   ScbCapability,
-  ScbGrant,
   ScbRawHeader,
   ScbSessionTombstone,
-} from "../../../scb-core/src/types.ts";
+} from "@scb/core";
+import type {
+  ScbMutableSessionGrantStore,
+  ScbSandboxSessionKey,
+  ScbSessionGrantStore,
+  ScbSessionState,
+  SessionMutationResult,
+} from "../types.ts";
 
-export type { ScbRawHeader, ScbSessionTombstone };
-
-export type ScbSandboxSessionKey = {
-  readonly teamId: string;
-  readonly projectId: string;
-  /** Ephemeral runtime session ID (`claims.sandbox_id`, `sandbox.currentSession().sessionId`). */
-  readonly sessionId: string;
+export type {
+  ScbMutableSessionGrantStore,
+  ScbRawHeader,
+  ScbSandboxSessionKey,
+  ScbSessionGrantStore,
+  ScbSessionState,
+  ScbSessionTombstone,
+  SessionMutationResult,
 };
 
-export type ScbSessionState = {
-  readonly grants: readonly ScbGrant[];
-  readonly tombstones?: readonly ScbSessionTombstone[];
-  /**
-   * Optional defense-in-depth assertion against `claims.sandbox_name`.
-   * Session lookup always keys on `(teamId, projectId, sessionId)` alone.
-   */
-  readonly expectedSandboxName?: string;
-};
-
-export interface ScbSessionGrantStore {
-  getSessionState(key: ScbSandboxSessionKey): Promise<ScbSessionState | null>;
-}
-
-export type SessionMutationResult =
-  | { readonly ok: true }
-  | {
-      readonly ok: false;
-      readonly error: "scb_invalid_grant" | "scb_grant_conflict";
-      readonly reasons: readonly string[];
-    };
-
-export interface InMemorySessionGrantStore extends ScbSessionGrantStore {
+export interface InMemorySessionGrantStore extends ScbMutableSessionGrantStore {
   putSessionGrants(
     key: ScbSandboxSessionKey,
     rawGrants: readonly unknown[],

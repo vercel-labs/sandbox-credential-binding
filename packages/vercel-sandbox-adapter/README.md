@@ -1,53 +1,74 @@
 # `@scb/vercel-sandbox-adapter`
 
-Zero-dependency TypeScript compiler that validates SCB v0.1 Resolved Proxy
-Grants and lowers supported grants to `@vercel/sandbox@5.1.0` `NetworkPolicy`
-objects, alongside secret-free guest environment variables, rendered guest
-files, expiry reconciliation hints, and explicit degradation diagnostics.
+Zero-dependency TypeScript adapter implementing [RFC 0002](../../rfcs/0002-vercel-sandbox-forward-proxy.md) for Vercel Sandbox (`@vercel/sandbox@5.1.0`):
 
-See [`rfcs/0001-vercel-sandbox-lowering.md`](../../rfcs/0001-vercel-sandbox-lowering.md)
-for the two-tier Vercel Sandbox model (`NetworkPolicy` lowering vs.
-`forwardURL` + `defineSandboxProxy` polyfill), live `@vercel/sandbox@5.1.0`
-probe findings, and conformance breakdown across `SCB-01` through `SCB-21`.
+- **Secret-free `forwardURL` policy compiler** (`lowerScbGrantsToForwardPolicy`) that compiles SCB v0.1 Resolved Proxy Grants into a secret-free `NetworkPolicy` pointing bound hosts at your egress proxy, plus placeholder-only `guestEnv` and `guestFiles`.
+- **`ScbSessionBinder` implementation** (`createForwardedScbBinder`) with `substrate: "forwarded"`, exposing the same session lifecycle contract (`prepare`, `replaceGrants`, `refreshGrant`, `revokeGrant`, `unbindSession`) used by native local substrates like `guest-sandbox`.
+- **Session-scoped OIDC egress proxy** (`@scb/vercel-sandbox-adapter/proxy`) verifying `Vercel-Sandbox-Oidc-Token` with zero external runtime dependencies, enforcing `SCB-01`–`SCB-19` on live HTTP/1.1 keep-alive connections (Node primary handler + opt-in Web Fetch handler), and providing AES-256-GCM AAD-bound session state sealing for KV/Redis stores.
+
+> Static Tier 1 `NetworkPolicy` lowering ([RFC 0001](../../rfcs/0001-vercel-sandbox-lowering.md)) was withdrawn and removed so development and production run exclusively on full-conformance `scb.core` substrates with zero dev → prod security cliff.
 
 ## Exports
 
-- `lowerScbGrantsToNetworkPolicy(grants, options)`
-- Re-exports [`@scb/core`](../scb-core/README.md): `validateScbGrant`, `validateScbGrantBatch`, `mintScbPlaceholder`, `DEFAULT_PLACEHOLDER_PREFIX`, `compilePathGlobToRe2`, `hostsOverlap`, `hostMatchesPattern`, `hostPatternCovers`, and all SCB v0.1 types
-- `@vercel/sandbox@5.1.0` `NetworkPolicy` and `LowerTombstone` TypeScript definitions
+### `@scb/vercel-sandbox-adapter` (runtime-agnostic root)
+
+- `createForwardedScbBinder(options)`
+- `lowerScbGrantsToForwardPolicy(grants, options)`
+- Re-exports [`@scb/core`](../scb-core/README.md) (`ScbSessionBinder`, `validateScbGrant`, `validateScbGrantBatch`, `evaluateScbHttpRequest`, `mintScbPlaceholder`, `renderScbGuestArtifacts`, path/host utilities, and all SCB v0.1 types)
+- `@vercel/sandbox@5.1.0` `NetworkPolicy`, `ForwardedNetworkConfig`, and `ScbSessionGrantStore` / `ScbMutableSessionGrantStore` TypeScript definitions
+
+### `@scb/vercel-sandbox-adapter/proxy` (Node.js 24+ runtime)
+
+- `createVercelSandboxNodeHandler(options)` — primary full-conformance `IncomingMessage` / `ServerResponse` handler (`SCB-01`–`SCB-19`, raw `req.rawHeaders`, raw `Vercel-Forwarded-Path`, DNS-pinned SSRF protection)
+- `createVercelSandboxFetchHandler(options)` — opt-in Web Fetch `(Request) => Promise<Response>` handler for Next.js App Router / Vercel Functions
+- `createSandboxOidcVerifier(options)` — zero-dependency RS256 JWKS verifier for `Vercel-Sandbox-Oidc-Token`
+- `createInMemorySessionGrantStore()` — in-memory `ScbMutableSessionGrantStore` enforcing §7.2 refresh/revocation invariants and permanent placeholder tombstones
+- `sealSessionState` / `openSessionState` / `formatSessionKey` — AES-256-GCM AAD-bound session sealing for external KV/Redis stores
+- `createNodeHttpsUpstreamTransport` / `isBlockedUpstreamIp` / `UpstreamSsrfBlockedError`
 
 ## Usage
 
 ```ts
-import {
-  lowerScbGrantsToNetworkPolicy,
-  mintScbPlaceholder,
-} from "./src/index.ts";
+import { Sandbox } from "@vercel/sandbox";
+import { createForwardedScbBinder } from "@scb/vercel-sandbox-adapter";
+import { createInMemorySessionGrantStore } from "@scb/vercel-sandbox-adapter/proxy";
 
-// Mint placeholders on the host before constructing Resolved Proxy Grants
-const placeholder = mintScbPlaceholder();
+const grantStore = createInMemorySessionGrantStore();
 
-const result = lowerScbGrantsToNetworkPolicy([grant], {
-  placeholderStrategy: "match-headers", // default is "fail-closed"
+const binder = createForwardedScbBinder({
+  forwardURL: "https://scb-proxy.example.com/v1/egress",
   basePolicy: "allow-all",
-  // Optional: emit 403 scb_grant_expired / scb_grant_revoked for already-zeroized grants
-  tombstones: [],
+  teamId: process.env.VERCEL_TEAM_ID,
+  projectId: process.env.VERCEL_PROJECT_ID,
+  grantStore,
 });
 
-if (!result.ok) {
-  throw new Error(`${result.error}: ${result.reasons.join("; ")}`);
+// 1. Compile secret-free NetworkPolicy + placeholder-only guest env/files
+const prepared = await binder.prepare(grants);
+if (!prepared.ok) {
+  throw new Error(`${prepared.error}: ${prepared.reasons.join("; ")}`);
 }
 
-// Pass result.networkPolicy to Sandbox.create({ networkPolicy }) or
-// sandbox.update({ networkPolicy: result.networkPolicy }), export
-// result.guestEnv and result.guestFiles into the sandbox, inspect
-// result.degradations, and schedule re-lowering around result.nextExpiryMs.
+// 2. Create the sandbox (NetworkPolicy contains zero secret bytes)
+const sandbox = await Sandbox.create({
+  networkPolicy: prepared.networkConfig.networkPolicy,
+});
+
+// 3. Bind active grants to the ephemeral runtime session ID
+const session = { sessionId: sandbox.currentSession().sessionId };
+await binder.replaceGrants(session, grants);
+
+// 4. Rotate or revoke live without calling sandbox.update({ networkPolicy })
+await binder.refreshGrant(session, rotatedGrant);
+await binder.revokeGrant(session, rotatedGrant.grant_id);
 ```
 
-## Testing
+## Building & Testing
 
 Requires Node.js 24+ (zero runtime dependencies):
 
 ```bash
-node --test test/*.test.mjs
+npm run build
+npm run typecheck
+node --test test/*.test.ts
 ```

@@ -7,8 +7,9 @@ import {
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
   validateScbOwnerReplace,
-} from "../../../scb-core/src/index.ts";
-import type { ScbGrant, ScbSessionTombstone } from "../../../scb-core/src/types.ts";
+  type ScbGrant,
+  type ScbSessionTombstone,
+} from "@scb/core";
 import type {
   InMemorySessionGrantStore,
   ScbSandboxSessionKey,

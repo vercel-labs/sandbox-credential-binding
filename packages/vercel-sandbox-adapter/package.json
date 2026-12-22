@@ -2,18 +2,33 @@
   "name": "@scb/vercel-sandbox-adapter",
   "version": "0.1.0",
   "private": true,
-  "description": "Zero-dependency TypeScript adapter lowering SCB v0.1 grants to Vercel Sandbox NetworkPolicy.",
+  "description": "Zero-external-dependency TypeScript forwarded (`forwardURL`) compiler, ScbSessionBinder, and OIDC-authenticated SCB v0.1 proxy for Vercel Sandbox (RFC 0002).",
   "license": "MIT",
   "type": "module",
+  "types": "./dist/index.d.ts",
   "exports": {
-    ".": "./src/index.ts",
-    "./proxy": "./src/proxy/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./proxy": {
+      "types": "./dist/proxy/index.d.ts",
+      "default": "./dist/proxy/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "dependencies": {
+    "@scb/core": "file:../scb-core"
   },
   "engines": {
     "node": ">=24.0.0"
   },
   "scripts": {
-    "test": "node --test test/*.test.mjs",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "build": "tsc -p tsconfig.build.json",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit"
   }
 }

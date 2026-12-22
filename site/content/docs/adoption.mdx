@@ -1,9 +1,9 @@
 ---
 title: Runtime Adoption
-description: Using one SCB profile and grant model across local microVMs, containers, and hosted cloud sandboxes.
+description: Running full-conformance SCB across local microVMs (native embedded MITM) and hosted Vercel Sandboxes (forwarded forwardURL proxy) behind one ScbSessionBinder interface.
 ---
 
-A single platform often runs local microVMs on developer laptops, containers in CI, and hosted sandboxes in the cloud. SCB lets the control plane describe credentials once (using zero-secret Profiles and Authoring Grants) and deliver them across all three environments, including cloud proxies migrating from ambient header transforms.
+A single platform often runs local microVMs on developer laptops, containers in CI, and hosted sandboxes in the cloud. SCB lets the control plane describe credentials once—using zero-secret Profiles and Resolved Proxy Grants—and bind them across development and production with **zero dev → prod security cliff**.
 
 > **Control-plane transport & capability discovery:** SCB v0.1 leaves the grant-delivery RPC (REST, gRPC, Unix domain socket, or CLI file) out of scope (spec §1.1). Capability advertisement rides that same control-plane transport, while the in-band fallback is fail-closed admission with `scb_unsupported` and `missing_capabilities` ([`SCB-13`](/docs/conformance#SCB-13)).
 
@@ -16,17 +16,69 @@ Many hosted egress proxies already support ambient header transforms (`scb.injec
 3. **Explicit confused-deputy confinement ([`SCB-04`](/docs/conformance#SCB-04), [`SCB-05`](/docs/conformance#SCB-05)).** Replaying a placeholder to another inspected host or unauthorized header fails closed with `403 scb_placeholder_misbound`.
 4. **Unauthenticated requests stay unauthenticated ([`SCB-15`](/docs/conformance#SCB-15)).** A request that does not present a placeholder is not given credentials just because it targets a bound host. With ambient host-wide injection, an SSRF or untrusted redirect hitting that host silently inherits the sandbox's credentials; with placeholders, the caller has to explicitly present the bound token.
 
-## Three runtime topologies
+## Two full-conformance substrates behind `ScbSessionBinder`
+
+Rather than compiling down to a degraded static firewall ruleset in production, SCB collapses to two full-conformance (`SCB-01`–`SCB-19`) substrates that share one runtime-agnostic control-plane interface (`ScbSessionBinder` from `@scb/core`):
+
+| Dimension                                                                                                                | Dev: `guest-sandbox` (`native`)                                                          | Prod: Vercel Sandbox (`forwarded`, [RFC 0002](/docs/rfcs/0002-vercel-sandbox-forward-proxy))                      |
+| ------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| **Substrate**                                                                                                            | Embedded userspace MITM inside the local microVM/CONNECT gateway (`substrate: "native"`) | Secret-free `forwardURL` `NetworkPolicy` + session-scoped `/api/scb-proxy` (`substrate: "forwarded"`)             |
+| **Where secrets live**                                                                                                   | Host-side daemon/proxy memory (never in guest env or VM disk)                            | Control-plane `ScbSessionGrantStore` (or AES-256-GCM sealed KV/Redis); **zero secret bytes in `NetworkPolicy`**   |
+| **Session identity**                                                                                                     | Local VM/session ID owned by the runtime                                                 | Verified RS256 `Vercel-Sandbox-Oidc-Token` keyed strictly by `(team_id, project_id, sandbox_id)`                  |
+| **L7 rules, Basic auth, query params**                                                                                   | Full `scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, `scb.query`         | Identical evaluator (`evaluateScbHttpRequest` from `@scb/core`) covering `SCB-01`–`SCB-19`                        |
+| **Keep-alive expiry, revocation & rotation ([`SCB-08`](/docs/conformance#SCB-08)–[`SCB-10`](/docs/conformance#SCB-10))** | Enforced per-request on open keep-alive/HTTP/2 connections                               | Enforced per-request on open HTTP/1.1 keep-alive connections without calling `sandbox.update({ networkPolicy })`  |
+| **Pause/resume & `Sandbox.fork()` (spec §7.4)**                                                                          | Restored VMs start with empty `active_grants` until re-authorized                        | Resumed/forked sandboxes get a fresh `sandbox_id` and fail closed (`403 scb_session_unauthorized`) until re-bound |
+
+> **Why static `NetworkPolicy` lowering was withdrawn:** [RFC 0001](/docs/rfcs/0001-vercel-sandbox-lowering) originally explored lowering SCB grants directly into static `@vercel/sandbox@5.1.0` `NetworkPolicy` `transform.headers` rules. Live qualification (preserved in RFC 0001 §8) proved static lowering cannot enforce keep-alive revocation/rotation, copies embedded secrets across `Sandbox.fork()`, allows `//`/`%2e%2e` bypasses of `match.path` denies, and rejects Basic auth and `deny` rules. RFC 0001 is now **Withdrawn (Superseded by RFC 0002)** so development and production enforce the exact same security invariants.
+
+### Configuring `ScbSessionBinder` once at startup
+
+Application code configures its substrate binder once at startup and calls the same `prepare` → `replaceGrants` → `refreshGrant` → `revokeGrant` → `unbindSession` lifecycle methods in both dev and prod:
+
+```ts
+import type { ScbGrant, ScbSessionBinder } from "@scb/core";
+import { createForwardedScbBinder } from "@scb/vercel-sandbox-adapter";
+
+// Select the substrate once at startup:
+// - Dev: native embedded MITM binder (e.g. guest-sandbox connector, substrate: "native")
+// - Prod: Vercel Sandbox forwarded binder (RFC 0002, substrate: "forwarded")
+const binder: ScbSessionBinder =
+  process.env.SANDBOX_RUNTIME === "vercel"
+    ? createForwardedScbBinder({
+        forwardURL: "https://app.example.com/api/scb-proxy",
+        basePolicy: "allow-all",
+        teamId: process.env.VERCEL_TEAM_ID,
+        projectId: process.env.VERCEL_PROJECT_ID,
+        grantStore, // backed by KV/Redis using sealSessionState / openSessionState
+      })
+    : createLocalNativeScbBinder(/* guest-sandbox connector */);
+
+// 1. Prepare secret-free guest artifacts (env vars, templated files, substrate networkConfig)
+const prepared = await binder.prepare(grants);
+if (!prepared.ok) {
+  throw new Error(`${prepared.error}: ${prepared.reasons.join("; ")}`);
+}
+
+// 2. Start the sandbox with prepared.networkConfig and prepared.guestEnv / prepared.guestFiles,
+//    then bind active grants to the live ephemeral session ID.
+await binder.replaceGrants({ sessionId }, grants);
+
+// 3. Rotate or revoke live with zero sandbox restarts and zero NetworkPolicy updates
+await binder.refreshGrant({ sessionId }, rotatedGrant);
+await binder.revokeGrant({ sessionId }, revokedGrantId);
+```
+
+## Runtime topologies
 
 <RuntimeTopologiesDiagram />
 
-### 1. Local microVMs
+### 1. Local microVMs (`native`)
 
 When the local Sandbox Runtime already owns the guest's L3/L4 network interface (such as a `Virtualization.framework`, KVM, or Firecracker microVM attached to a userspace TCP/IP stack), it embeds the SCB proxy directly inside its userspace network stack and accepts **Resolved Proxy Grants** over its local control API. Embedding a lightweight native proxy in-process, rather than spawning a separate sidecar per VM, keeps memory overhead low when running 20–40 concurrent local agents and gives local sandboxes the same credential behavior as hosted cloud sandboxes. Traffic is intercepted at the gateway without requiring tools inside the VM to honor `HTTPS_PROXY`, so Go and Rust binaries that ignore proxy env vars still route through the proxy (provided they trust the sandbox's ephemeral CA; binaries compiled with embedded `webpki-roots` rather than OS roots will not trust an injected system CA).
 
 For pause/resume and VM forks, restored sandboxes start with an empty `active_grants` set; see [VM snapshots & forks](/docs/architecture#vm-snapshots--forks) for the authorized-resume flow (spec §7.4).
 
-### 2. Containers via CONNECT
+### 2. Containers via CONNECT (`native`)
 
 When the workload runs inside a container, Linux namespace, or remote worker where modifying the L3/L4 network stack isn't practical, run a conformant **standalone HTTP `CONNECT` proxy** on the trusted side of the boundary.
 
@@ -54,35 +106,17 @@ GIT_SSL_CAINFO=/path/to/proxy-ca.pem
 
 Enforce at the container or network layer that direct outbound port 80/443 egress bypass is blocked so [`SCB-06`](/docs/conformance#SCB-06) plaintext refusal applies to all traffic; unbound HTTPS hosts tunnel through without TLS termination.
 
-### 3. Hosted cloud sandboxes & programmable proxies
+### 3. Hosted Vercel Sandboxes (`forwarded` via `forwardURL` + `/api/scb-proxy`)
 
-Hosted sandboxes and programmable egress proxies, such as [Vercel Sandbox's firewall](https://vercel.com/docs/sandbox/concepts/firewall) (`@vercel/sandbox@5.1.0` `networkPolicy.allow` entries combining `match.headers`, `match.path`/`method`, `transform.headers`, `response`, and `forwardURL` rules), Envoy `ext_authz` filters, or custom `mitmproxy` addons, already terminate egress traffic outside the sandbox.
+In production on [Vercel Sandbox](https://vercel.com/docs/sandbox/concepts/firewall) (`@vercel/sandbox@5.1.0`), [`@scb/vercel-sandbox-adapter`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/vercel-sandbox-adapter) implements [RFC 0002](/docs/rfcs/0002-vercel-sandbox-forward-proxy):
 
-A control plane targeting _both_ native SCB runtimes (`guest-sandbox-scb`) and Vercel Sandbox does not need two separate credential models. For Vercel Sandbox specifically, integration splits into two tiers (specified in [RFC 0001](/docs/rfcs/0001-vercel-sandbox-lowering) and [RFC 0002](/docs/rfcs/0002-vercel-sandbox-forward-proxy)):
+1. **Secret-free `NetworkPolicy`:** `createForwardedScbBinder` / `lowerScbGrantsToForwardPolicy` emits `{ allow: { [host]: [{ forwardURL }] } }` with zero secret bytes and placeholder-only `guestEnv` / `guestFiles`. Bound hosts cannot reach the proxy directly from guest code, and `Vercel-Sandbox-Oidc-Token` + `Vercel-Forwarded-*` headers are stamped by the sandbox firewall outside the VM.
+2. **Session-scoped `/api/scb-proxy`:** Mount `createVercelSandboxNodeHandler` (primary full-conformance Node `IncomingMessage`/`ServerResponse` handler preserving raw `Vercel-Forwarded-Path`, raw `req.rawHeaders`, and DNS-pinned SSRF protection) or `createVercelSandboxFetchHandler` (opt-in Web Fetch handler for Next.js App Router / Vercel Functions) from `@scb/vercel-sandbox-adapter/proxy`.
+3. **Ephemeral session keying & encrypted store:** Bind active grants strictly by `(teamId, projectId, sessionId)` where `sessionId = sandbox.currentSession().sessionId` (`claims.sandbox_id`). On serverless deployments, wrap grant state with `sealSessionState` / `openSessionState` (AES-256-GCM bound to the session key via AAD) in KV/Redis so resumed or forked sandboxes automatically fail closed with `403 scb_session_unauthorized` until re-authorized.
 
-- **Direct `NetworkPolicy` lowering** ([RFC 0001](/docs/rfcs/0001-vercel-sandbox-lowering), [`packages/vercel-sandbox-adapter`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/vercel-sandbox-adapter)), which compiles `mode: "inject"` grants (including multi-header bundles on one host) and opt-in single-slot `mode: "placeholder"` grants directly to `@vercel/sandbox@5.1.0` `NetworkPolicy`, failing closed on unsupported features and reporting every remaining gap in `degradations[]`.
-- **`forwardURL` + `defineSandboxProxy` polyfill** ([RFC 0002](/docs/rfcs/0002-vercel-sandbox-forward-proxy)) for grants that `NetworkPolicy` cannot express safely (such as `deny` rules, Basic auth, non-header placements, multi-slot placeholder hosts, non-443 HTTPS ports, or hard mid-connection revocation). Testing against `@vercel/sandbox@5.1.0` confirmed `forwardURL` carries RS256 OIDC tokens, preserves raw `Vercel-Forwarded-Path` and duplicate wire headers, enforces `SNI == Host`, and supports mid-connection rotation and revocation over HTTP/1.1 keep-alive, provided the proxy reads raw `Vercel-Forwarded-Path` and raw multi-value headers before `defineSandboxProxy` normalizes URLs and joins Fetch `Headers`. (For ordinary private npm installs inside Vercel Sandboxes, `@vercel/sandbox@5.1.0` also provides built-in `credentials: { npm: true }`.)
+(For ordinary private npm registry installs inside Vercel Sandboxes, `@vercel/sandbox@5.1.0` also provides built-in `credentials: { npm: true }`.)
 
-Static `NetworkPolicy` lowering is a best-effort compilation target with explicit degradations rather than a `scb.core`-conformant proxy; full `scb.core` conformance requires a native proxy or a programmable `forwardURL` path.
-
-| Grant requirement                                                                                                                                                       | Native SCB runtime (`scb.core`+)                                                                                                   | `@vercel/sandbox@5.1.0` `NetworkPolicy` (via `packages/vercel-sandbox-adapter`)                                                                                                                                                                                                                                                                                                                                         |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Ambient host/path header stamping (`mode: "inject"`, `header` / `authorization`)                                                                                        | Admitted directly (`scb.inject`)                                                                                                   | Lowered directly to `allow[host]` `match` + `transform.headers`; same-host multi-credential grants with identical `allow` rules merge into one multi-header transform, while overlapping exact/wildcard host keys fail closed (`scb_grant_conflict`)                                                                                                                                                                    |
-| Placeholder-bound header/Bearer substitution (`mode: "placeholder"`, `header` / `authorization`)                                                                        | Admitted with full confused-deputy & slot enforcement ([`SCB-04`](/docs/conformance#SCB-04), [`SCB-05`](/docs/conformance#SCB-05)) | Fails closed by default (`fail-closed`). Opt-in `match-headers` lowers single-slot hosts via `match.headers` + `transform.headers`, preserving [`SCB-14`](/docs/conformance#SCB-14) same-slot multi-grant dispatch and [`SCB-15`](/docs/conformance#SCB-15) unauthenticated passthrough, while reporting remaining `SCB-01`/`04`–`06`/`12` degradations (multi-slot and mixed `placeholder`+`inject` hosts fail closed) |
-| Explicit `deny` rules & RFC 3986 path canonicalization ([`SCB-15`](/docs/conformance#SCB-15), [`SCB-16`](/docs/conformance#SCB-16))                                     | Canonicalized path + `deny`-before-`allow`                                                                                         | Always fails closed on `deny` rules (`scb_unsupported`, `scb.l7_rules`) because testing against `@vercel/sandbox@5.1.0` showed `//`, `%2e%2e`, `%2f`, and `\` bypass `match.path` denies and still inject secrets; `allow`-only path rules lower with a high-severity `SCB-16` degradation                                                                                                                              |
-| Git over HTTPS (`authorization_basic_password`) or Stripe (`authorization_basic_username`) ([`SCB-02`](/docs/conformance#SCB-02), [`SCB-18`](/docs/conformance#SCB-18)) | Admitted                                                                                                                           | Always fails closed (`scb_unsupported`); static header transforms cannot decode Base64 and preserve client usernames or passwords                                                                                                                                                                                                                                                                                       |
-| Query, path-template, and SigV4 placements ([`SCB-19`](/docs/conformance#SCB-19)–[`SCB-21`](/docs/conformance#SCB-21)) and non-443 ports                                | Admitted when capability is advertised                                                                                             | Always fails closed (`scb_unsupported`); `NetworkTransformer` modifies headers on HTTPS port 443 only                                                                                                                                                                                                                                                                                                                   |
-| SNI vs. `Host` reconciliation ([`SCB-07`](/docs/conformance#SCB-07))                                                                                                    | Enforced before grant lookup (`scb_authority_mismatch`)                                                                            | Testing confirmed `@vercel/sandbox@5.1.0` blocks `SNI != Host` (HTTP/1.1) and `SNI != :authority` (HTTP/2) with plain-text `403` (0 bytes forwarded upstream); reported as a `warning` (`confidentiality: "preserved"`) because the response body is plain text rather than JSON `scb_authority_mismatch`                                                                                                               |
-| Live TTL expiry, revocation, & in-place OAuth rotation ([`SCB-08`](/docs/conformance#SCB-08)–[`SCB-10`](/docs/conformance#SCB-10))                                      | Atomic per-grant refresh + per-request keep-alive expiry                                                                           | Adapter returns `nextExpiryMs` and per-grant `expiresAtMs`/`ttlMs` hints plus secret-free `tombstones[]` (`403 scb_grant_expired` / `scb_grant_revoked`) for re-lowering via `sandbox.update({ networkPolicy })`; updates apply to new connections only and do not expire already-open HTTP/1.1 keep-alive or HTTP/2 connections                                                                                        |
-| Pause/resume and `Sandbox.fork()` secret residency (spec §7.4)                                                                                                          | Resumes with empty `active_grants` until re-authorized                                                                             | `NetworkPolicy` persists secrets in sandbox config and copies across `Sandbox.fork()`; adapter emits a high-severity degradation against spec §7.4 (code `SCB-7.4`) so callers strip or rotate secrets before pausing or forking                                                                                                                                                                                        |
-
-Lowering `mode: "placeholder"` onto `NetworkPolicy` (`placeholderStrategy: "match-headers"`) carries three operational requirements:
-
-1. **Sandbox env & file bootstrap.** SDKs inside the sandbox expect their env vars (such as `OPENAI_API_KEY`) and templated config files (`~/.npmrc`) to be populated before dialing. The control plane mints placeholders with `mintScbPlaceholder()`, and the adapter renders `guestEnv` and `guestFiles` with placeholders only (never real secrets), relying on `transform.headers` to substitute the secret on the wire.
-2. **Control-plane lifecycle reconciliation & tombstones.** Because declarative `NetworkPolicy` snapshots rules per TLS connection (both HTTP/1.1 keep-alive and HTTP/2), the control plane must schedule re-lowering around `nextExpiryMs` and call `sandbox.update({ networkPolicy })`. Once a grant expires or is revoked, the control plane can zeroize the secret immediately and pass a secret-free `LowerTombstone` so new connections receive `403 scb_grant_expired` or `403 scb_grant_revoked`. Full [`SCB-08`](/docs/conformance#SCB-08)–[`SCB-10`](/docs/conformance#SCB-10) mid-connection guarantees require `forwardURL` or native `scb.core`.
-3. **Persistent & forked sandboxes.** Because `Sandbox.fork()` copies `networkPolicy`, control planes using persistent or forked sandboxes must clear secrets from `networkPolicy` before pausing or forking and re-issue fresh grants on authorized resume.
-
-Once a hosted cloud proxy adds native `scb.core`, the orchestrator switches from lowering (or a `forwardURL` polyfill) to direct Resolved Proxy Grant admission without changing Credential Profiles or tools inside the sandbox.
+Once Vercel Sandbox natively integrates `scb.core` in its edge firewall (see the upstream platform asks preserved in [RFC 0001 §10.2](/docs/rfcs/0001-vercel-sandbox-lowering#102-asks-for-vercel-sandbox-upstream)), control planes can switch from the `forwarded` binder to a `native` Vercel Sandbox binder at startup without changing Credential Profiles, guest tooling, or session lifecycle call sites.
 
 ## Composing with login & approvals
 

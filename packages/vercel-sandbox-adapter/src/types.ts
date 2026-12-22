@@ -1,12 +1,14 @@
-// Structural parity with @vercel/sandbox@5.1.0 NetworkPolicy types (zero runtime deps).
+// Structural parity with @vercel/sandbox@5.1.0 NetworkPolicy types and
+// RFC 0002 forwarded (`forwardURL`) compiler & binder contracts (zero runtime deps).
 
 import type {
   ScbAdmissionErrorCode,
   ScbCapability,
   ScbGrant,
-  ScbGrantMode,
-  ScbHeaderLikePlacement,
-} from "../../scb-core/src/types.ts";
+  ScbGrantSummary,
+  ScbGuestFile,
+  ScbSessionTombstone,
+} from "@scb/core";
 
 export type {
   ScbAdmissionErrorCode,
@@ -14,6 +16,9 @@ export type {
   ScbAwsSigv4Placement,
   ScbBasicPasswordPlacement,
   ScbBasicUsernamePlacement,
+  ScbBindSessionOptions,
+  ScbBinderFailure,
+  ScbBinderMutationResult,
   ScbBindingEntry,
   ScbCapability,
   ScbCredentialDeclaration,
@@ -21,23 +26,35 @@ export type {
   ScbFileTemplate,
   ScbGrant,
   ScbGrantMode,
+  ScbGrantSummary,
+  ScbGuestArtifacts,
+  ScbGuestFile,
   ScbHeaderLikePlacement,
   ScbHeaderPlacement,
   ScbHttpRule,
   ScbInlineSecret,
   ScbPathTemplatePlacement,
   ScbPlacement,
+  ScbPrepareOptions,
+  ScbPrepareResult,
+  ScbPreparedSession,
   ScbProfile,
   ScbQueryPlacement,
+  ScbRawHeader,
   ScbRefSecret,
+  ScbRefreshGrantOptions,
   ScbSecretDescriptor,
+  ScbSessionBinder,
+  ScbSessionKey,
+  ScbSessionTombstone,
+  ScbSubstrateKind,
   ValidateGrantBatchResult,
   ValidateGrantBatchSuccess,
   ValidateGrantFailure,
   ValidateGrantOptions,
   ValidateGrantResult,
   ValidateGrantSuccess,
-} from "../../scb-core/src/types.ts";
+} from "@scb/core";
 
 export type NetworkTransformer = {
   headers?: Record<string, string>;
@@ -97,98 +114,20 @@ export type NetworkPolicyObject = {
 
 export type NetworkPolicy = "allow-all" | "deny-all" | NetworkPolicyObject;
 
-// Lowering types (targets @vercel/sandbox@5.1.0 exclusively).
+// Forwarded (`forwardURL`) compiler types (RFC 0002).
 
-export type PlaceholderStrategy = "fail-closed" | "match-headers";
-
-/**
- * Secret-free tombstone for emitting `403 scb_grant_expired` or
- * `403 scb_grant_revoked` rules on new connections after the host control
- * plane has zeroized the original secret (§7.3).
- */
-export type LowerTombstone = {
-  grantId: string;
-  hosts: string[];
-  placeholder: string;
-  placements: ScbHeaderLikePlacement[];
-  reason: "expired" | "revoked";
-};
-
-export type LowerOptions = {
-  placeholderStrategy?: PlaceholderStrategy;
-  basePolicy?: NetworkPolicy;
-  widenOuterPolicy?: boolean;
-  allowNonExpiring?: boolean;
-  nowMs?: number;
-  tombstones?: readonly LowerTombstone[];
-};
-
-export type LoweredGuestFile = {
-  path: string;
-  content: string;
-  mode: number;
-  grantId: string;
-  credentialId: string;
-};
-
-export type LoweredDegradationCode =
-  | "scheme_casing_normalized"
-  | "cross_host_misbound_no_403"
-  | "wrong_slot_misbound_no_403"
-  | "plaintext_http_no_403"
-  | "sni_host_non_scb_error"
-  | "ttl_expiry_timer_based"
-  | "revocation_policy_rewrite"
-  | "rotation_policy_rewrite"
-  | "duplicate_slot_no_400"
-  | "raw_path_no_canonicalization"
-  | "persistent_fork_secret_residency"
+export type ForwardNoticeCode =
   | "forward_http1_alpn_only"
   | "proxy_host_wildcard_reachable";
 
-export type LoweredDegradation = {
+export type ForwardNotice = {
   conformanceId: string;
-  code: LoweredDegradationCode;
-  severity: "warning" | "high";
-  confidentiality: "preserved" | "degraded";
+  code: ForwardNoticeCode;
+  severity: "warning";
+  confidentiality: "preserved";
   grantIds: string[];
   message: string;
 };
-
-export type LoweredGrantSummary = {
-  grantId: string;
-  profileId: string;
-  mode: ScbGrantMode;
-  hosts: string[];
-  expiresAt: string | null;
-  expiresAtMs: number | null;
-  ttlMs: number | null;
-  expired: boolean;
-};
-
-export type LowerSuccess = {
-  ok: true;
-  placeholderStrategy: PlaceholderStrategy;
-  networkPolicy: NetworkPolicy;
-  guestEnv: Record<string, string>;
-  guestFiles: LoweredGuestFile[];
-  /** Earliest future grant expiry (ms since epoch) as a control-plane reconciliation hint, or null. */
-  nextExpiryMs: number | null;
-  degradations: LoweredDegradation[];
-  grants: LoweredGrantSummary[];
-};
-
-export type LowerFailure = {
-  ok: false;
-  placeholderStrategy: PlaceholderStrategy | string;
-  error: ScbAdmissionErrorCode;
-  missing_capabilities: ScbCapability[];
-  reasons: string[];
-};
-
-export type LowerResult = LowerSuccess | LowerFailure;
-
-// Tier 2 (`forwardURL`) and hybrid Tier 1 + Tier 2 compiler types (RFC 0002).
 
 export type ForwardLowerOptions = {
   forwardURL: string;
@@ -196,7 +135,7 @@ export type ForwardLowerOptions = {
   widenOuterPolicy?: boolean;
   allowNonExpiring?: boolean;
   /**
-   * Capabilities advertised by the Tier 2 SCB proxy.
+   * Capabilities advertised by the SCB proxy.
    * Defaults to `DEFAULT_EVALUATOR_CAPABILITIES` (`scb.core`, `scb.l7_rules`,
    * `scb.inject`, `scb.basic_username`, `scb.query`).
    */
@@ -213,11 +152,11 @@ export type ForwardLowerSuccess = {
   ok: true;
   forwardURL: string;
   networkPolicy: NetworkPolicy;
-  guestEnv: Record<string, string>;
-  guestFiles: LoweredGuestFile[];
+  guestEnv: Readonly<Record<string, string>>;
+  guestFiles: readonly ScbGuestFile[];
   nextExpiryMs: number | null;
-  degradations: LoweredDegradation[];
-  grants: LoweredGrantSummary[];
+  degradations: ForwardNotice[];
+  grants: readonly ScbGrantSummary[];
   forwardedHosts: string[];
 };
 
@@ -230,48 +169,85 @@ export type ForwardLowerFailure = {
 
 export type ForwardLowerResult = ForwardLowerSuccess | ForwardLowerFailure;
 
-export type HybridTierRoute = "tier1" | "tier2" | "auto";
+// Session store & forwarded ScbSessionBinder contracts (runtime-agnostic).
 
-export type HybridCompileOptions = {
-  tier1?: Omit<LowerOptions, "basePolicy" | "widenOuterPolicy" | "allowNonExpiring" | "nowMs">;
-  tier2: Omit<ForwardLowerOptions, "basePolicy" | "widenOuterPolicy" | "allowNonExpiring" | "nowMs">;
-  basePolicy?: NetworkPolicy;
-  widenOuterPolicy?: boolean;
-  allowNonExpiring?: boolean;
-  nowMs?: number;
+export type ScbSandboxSessionKey = {
+  readonly teamId: string;
+  readonly projectId: string;
+  /** Ephemeral runtime session ID (`claims.sandbox_id`, `sandbox.currentSession().sessionId`). */
+  readonly sessionId: string;
+};
+
+export type ScbSessionState = {
+  readonly grants: readonly ScbGrant[];
+  readonly tombstones?: readonly ScbSessionTombstone[];
   /**
-   * Optional per-grant tier selector. Defaults to `"auto"`, which places a
-   * grant on Tier 1 when `tier1` supports it within `maxTier1DegradationSeverity`
-   * and routes everything else to Tier 2.
+   * Optional defense-in-depth assertion against `claims.sandbox_name`.
+   * Session lookup always keys on `(teamId, projectId, sessionId)` alone.
    */
-  route?: (grant: ScbGrant) => HybridTierRoute;
+  readonly expectedSandboxName?: string;
+};
+
+export interface ScbSessionGrantStore {
+  getSessionState(key: ScbSandboxSessionKey): Promise<ScbSessionState | null>;
+}
+
+export type SessionMutationResult =
+  | { readonly ok: true }
+  | {
+      readonly ok: false;
+      readonly error: "scb_invalid_grant" | "scb_grant_conflict";
+      readonly reasons: readonly string[];
+    };
+
+export type MaybePromise<T> = T | Promise<T>;
+
+/**
+ * Writable session grant store contract consumed by `createForwardedScbBinder`.
+ * Implemented directly by `createInMemorySessionGrantStore()` (sync) and by
+ * async KV / Redis / Postgres backing stores using `sealSessionState`.
+ */
+export interface ScbMutableSessionGrantStore extends ScbSessionGrantStore {
+  putSessionGrants(
+    key: ScbSandboxSessionKey,
+    rawGrants: readonly unknown[],
+    options?: {
+      readonly allowNonExpiring?: boolean;
+      readonly expectedSandboxName?: string;
+    },
+  ): MaybePromise<SessionMutationResult>;
+  upsertSessionGrant(
+    key: ScbSandboxSessionKey,
+    rawGrant: unknown,
+    options?: { readonly allowNonExpiring?: boolean },
+  ): MaybePromise<SessionMutationResult>;
+  revokeSessionGrant(
+    key: ScbSandboxSessionKey,
+    grantId: string,
+  ): MaybePromise<boolean>;
+  deleteSession(key: ScbSandboxSessionKey): MaybePromise<boolean>;
+}
+
+export type ForwardedNetworkConfig = {
+  readonly forwardURL: string;
+  readonly networkPolicy: NetworkPolicy;
+  readonly degradations: readonly ForwardNotice[];
+};
+
+export type ForwardedScbBinderOptions = {
+  readonly forwardURL: string;
+  readonly grantStore: ScbMutableSessionGrantStore;
+  /** Default Vercel team ID used when `session.teamId` is omitted on lifecycle calls. */
+  readonly teamId?: string;
+  /** Default Vercel project ID used when `session.projectId` is omitted on lifecycle calls. */
+  readonly projectId?: string;
+  readonly basePolicy?: NetworkPolicy;
+  readonly widenOuterPolicy?: boolean;
+  readonly allowDirectProxyHost?: boolean;
+  readonly allowNonExpiring?: boolean;
   /**
-   * Under `route: "auto"`, maximum allowed Tier 1 degradation severity before
-   * falling back to Tier 2. Defaults to `"high"` (so unsupported Tier 1 grants
-   * fall back to Tier 2; pass `"warning"` to route any grant with a `high`
-   * Tier 1 degradation such as `SCB-7.4` or `SCB-08` to Tier 2 automatically).
+   * Capabilities advertised by the backing SCB proxy.
+   * Defaults to `DEFAULT_EVALUATOR_CAPABILITIES`.
    */
-  maxTier1DegradationSeverity?: "warning" | "high";
+  readonly capabilities?: readonly ScbCapability[];
 };
-
-export type HybridCompileSuccess = {
-  ok: true;
-  networkPolicy: NetworkPolicy;
-  guestEnv: Record<string, string>;
-  guestFiles: LoweredGuestFile[];
-  nextExpiryMs: number | null;
-  degradations: LoweredDegradation[];
-  grants: LoweredGrantSummary[];
-  tier1Grants: ScbGrant[];
-  tier2Grants: ScbGrant[];
-  forwardedHosts: string[];
-};
-
-export type HybridCompileFailure = {
-  ok: false;
-  error: ScbAdmissionErrorCode;
-  missing_capabilities: ScbCapability[];
-  reasons: string[];
-};
-
-export type HybridCompileResult = HybridCompileSuccess | HybridCompileFailure;

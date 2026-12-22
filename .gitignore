@@ -8,3 +8,4 @@
 
 # dependencies & build artifacts
 node_modules
+packages/*/dist/

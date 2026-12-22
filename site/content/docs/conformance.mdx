@@ -7,7 +7,7 @@ SCB ships two executable, language-neutral test suites so any egress proxy or co
 
 - **Wire conformance vectors (`conformance/v0.1/SCB-01.json` through `SCB-21.json`):** Run against a local mock upstream to verify client-visible and upstream-visible HTTP/TLS behavior. A proxy claiming **`scb.core`** MUST pass **`SCB-01` through `SCB-14`**; a proxy advertising any optional capability MUST pass every vector tagged with that capability and fail closed with `scb_unsupported` on unadvertised capabilities.
 - **Admission & schema corpus ([`conformance/v0.1/admission/cases.json`](https://github.com/vercel-labs/sandbox-credential-binding/blob/main/conformance/v0.1/admission/cases.json), `ADM-01` through `ADM-44`):** Paired with Draft 2020-12 JSON Schemas in [`schema/v0.1/`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/schema/v0.1), verifying strict field admission, `x-` extensions, ABNF grammars, single-profile non-overlapping endpoints (§4.2.3), `mode: "inject"` profile reuse, secret-safe diagnostics, and batch `scb_grant_conflict` rules.
-- **Lifecycle corpus ([`conformance/v0.1/lifecycle/cases.json`](https://github.com/vercel-labs/sandbox-credential-binding/blob/main/conformance/v0.1/lifecycle/cases.json), `LFC-01` through `LFC-08`):** Verifies §7.2 Automated In-Place Refresh vs. Explicit Authenticated Owner Replace and permanent revoked-placeholder tombstoning (`403 {"error": "scb_grant_revoked"}`).
+- **Lifecycle corpus ([`conformance/v0.1/lifecycle/cases.json`](https://github.com/vercel-labs/sandbox-credential-binding/blob/main/conformance/v0.1/lifecycle/cases.json), `LFC-01` through `LFC-09`):** Verifies §7.2 Automated In-Place Refresh vs. Explicit Authenticated Owner Replace and permanent revoked-placeholder tombstoning (`403 {"error": "scb_grant_revoked"}`).
 
 > **v0.1 fixture scope:** `SCB-01` through `SCB-19` test full end-to-end wire behavior. In the current `v0.1` fixture pack, `SCB-20.json` (`scb.path_template`) and `SCB-21.json` (`scb.aws_sigv4`) are fail-closed admission stubs asserting `scb_unsupported` with `missing_capabilities`; positive-path fixtures will accompany their first reference implementations. `SCB-13.json` probes `path_template` as an unadvertised capability; if your proxy implements `scb.path_template`, swap in a capability you do not implement for that step.
 
@@ -134,7 +134,7 @@ Each JSON file in `conformance/v0.1/` is self-contained and uses the following t
 
 ### TypeScript schema & admission suite (`@scb/core`)
 
-In this repository, [`packages/scb-core`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/scb-core) validates `schema/v0.1/*.schema.json` and runs all 44 admission cases (`ADM-01`–`ADM-44`), all 8 lifecycle cases (`LFC-01`–`LFC-08`), and all 21 wire fixtures (`SCB-01`–`SCB-21`):
+In this repository, [`packages/scb-core`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/scb-core) validates `schema/v0.1/*.schema.json` and runs all 44 admission cases (`ADM-01`–`ADM-44`), all 9 lifecycle cases (`LFC-01`–`LFC-09`), and all 21 wire fixtures (`SCB-01`–`SCB-21`):
 
 ```sh
 cd packages/scb-core && node --test test/*.test.mjs

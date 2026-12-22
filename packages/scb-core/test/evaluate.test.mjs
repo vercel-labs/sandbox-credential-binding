@@ -871,15 +871,62 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
       "non-backtracking matchPathGlob must finish ReDoS probe quickly",
     );
   });
+
+  it("tombstones fail closed over active grants if a placeholder ever appears in both (defense in depth)", () => {
+    const ph = "scb_ph_v1_tombstonePrecedence0000001";
+    const grant = {
+      spec_version: "0.1",
+      grant_id: "gr-tomb-precedence",
+      mode: "placeholder",
+      expires_at: "2099-01-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "tomb.api",
+        credentials: [
+          {
+            id: "token",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        token: {
+          placeholder: ph,
+          secret: { kind: "inline", value: "sk_should_never_substitute" },
+        },
+      },
+    };
+    const res = evaluateScbHttpRequest(
+      {
+        scheme: "https",
+        sni: "api.example.test",
+        host: "api.example.test",
+        method: "GET",
+        rawPath: "/v1/test",
+        rawHeaders: [["Authorization", `Bearer ${ph}`]],
+      },
+      {
+        grants: [grant],
+        tombstones: [
+          { grantId: "gr-old", placeholders: [ph], reason: "revoked" },
+        ],
+      },
+      { nowMs: Date.parse("2026-12-20T00:00:00.000Z") },
+    );
+    assert.equal(res.action, "reject");
+    assert.equal(res.status, 403);
+    assert.equal(res.error, "scb_grant_revoked");
+  });
 });
 
-describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-08)", () => {
+describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => {
   const corpus = JSON.parse(fs.readFileSync(LIFECYCLE_CASES_PATH, "utf8"));
   const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
 
-  it("loads lifecycle conformance corpus with 8 LFC cases", () => {
+  it("loads lifecycle conformance corpus with 9 LFC cases", () => {
     assert.equal(corpus.spec_version, "0.1");
-    assert.equal(corpus.cases.length, 8);
+    assert.equal(corpus.cases.length, 9);
   });
 
   for (const testCase of corpus.cases) {

@@ -406,6 +406,47 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
       true,
     );
 
+    // Owner Replace rejects migrating or swapping an active placeholder across grant_ids.
+    const swapKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: "sbx_session_placeholder_swap",
+    };
+    const grantA = makeBearerGrant("secret_a_1", { grant_id: "gr-a" });
+    grantA.profile.credentials[0].env = ["API_TOKEN_A"];
+    grantA.bindings.token.placeholder = "scb_ph_v1_swapPlaceholderAlpha000001";
+    grantA.profile.endpoints = [{ host: "a.example.test", port: 443 }];
+    const grantB = makeBearerGrant("secret_b_1", { grant_id: "gr-b" });
+    grantB.profile.credentials[0].env = ["API_TOKEN_B"];
+    grantB.bindings.token.placeholder = "scb_ph_v1_swapPlaceholderBravo000001";
+    grantB.profile.endpoints = [{ host: "b.example.test", port: 443 }];
+    assert.equal(store.putSessionGrants(swapKey, [grantA, grantB]).ok, true);
+
+    const swappedA = structuredClone(grantA);
+    swappedA.bindings.token.placeholder = grantB.bindings.token.placeholder;
+    swappedA.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const swappedB = structuredClone(grantB);
+    swappedB.bindings.token.placeholder = grantA.bindings.token.placeholder;
+    swappedB.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const swapRes = store.putSessionGrants(swapKey, [swappedA, swappedB]);
+    assert.equal(swapRes.ok, false);
+    assert.equal(swapRes.error, "scb_grant_conflict");
+
+    const migratedC = makeBearerGrant("secret_c_wide", { grant_id: "gr-c" });
+    migratedC.bindings.token.placeholder = grantA.bindings.token.placeholder;
+    migratedC.profile.endpoints = [{ host: "*.example.test", port: 443 }];
+    const migrateRes = store.putSessionGrants(swapKey, [migratedC]);
+    assert.equal(migrateRes.ok, false);
+    assert.equal(migrateRes.error, "scb_grant_conflict");
+
+    // Original grants and tombstones remain untouched after rejected swaps/migrations.
+    const afterRejectedSwap = await store.getSessionState(swapKey);
+    assert.deepEqual(
+      afterRejectedSwap.grants.map((g) => g.grant_id),
+      ["gr-a", "gr-b"],
+    );
+    assert.equal(afterRejectedSwap.tombstones.length, 0);
+
     // Automated refresh also cannot revive a revoked mode="inject" grant.
     const injectKey = {
       teamId: TEAM_ID,

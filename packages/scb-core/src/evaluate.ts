@@ -755,6 +755,20 @@ export function evaluateScbHttpRequest(
   let needsPathCanonicalization = false;
   let hasBasicPlacementOnMatchingHost = false;
 
+  // Register tombstoned placeholders before active owners so revocation always
+  // fails closed (403 scb_grant_revoked) even if an external store supplies
+  // conflicting state.
+  for (const tombstone of sessionState.tombstones ?? []) {
+    for (const ph of tombstone.placeholders) {
+      placeholderOwners.push({
+        status: "tombstoned",
+        placeholder: ph,
+        grantId: tombstone.grantId,
+        reason: tombstone.reason,
+      });
+    }
+  }
+
   const activeGrants = sessionState.grants;
   for (const grant of activeGrants) {
     const mode = grant.mode ?? "placeholder";
@@ -817,17 +831,6 @@ export function evaluateScbHttpRequest(
           expiresAtMs,
         });
       }
-    }
-  }
-
-  for (const tombstone of sessionState.tombstones ?? []) {
-    for (const ph of tombstone.placeholders) {
-      placeholderOwners.push({
-        status: "tombstoned",
-        placeholder: ph,
-        grantId: tombstone.grantId,
-        reason: tombstone.reason,
-      });
     }
   }
 
@@ -1767,6 +1770,13 @@ export function validateScbOwnerReplace(
     tombstones.flatMap((t) => t.placeholders),
   );
   const existingById = new Map(existingGrants.map((g) => [g.grant_id, g]));
+  const existingPlaceholderOwner = new Map<string, string>();
+  for (const oldGrant of existingGrants) {
+    for (const ph of collectGrantPlaceholders(oldGrant)) {
+      existingPlaceholderOwner.set(ph, oldGrant.grant_id);
+    }
+  }
+  const seenNextPlaceholders = new Map<string, string>();
   const newlyTombstoned: ScbSessionTombstone[] = [];
   const retireGrantIds = new Set<string>();
 
@@ -1784,6 +1794,24 @@ export function validateScbOwnerReplace(
         );
         break;
       }
+      const priorOwnerGrantId = existingPlaceholderOwner.get(ph);
+      if (
+        priorOwnerGrantId !== undefined &&
+        priorOwnerGrantId !== nextGrant.grant_id
+      ) {
+        reasons.push(
+          `owner replace cannot migrate active placeholder from grant "${priorOwnerGrantId}" to grant "${nextGrant.grant_id}" (§7.2)`,
+        );
+        break;
+      }
+      const duplicateGrantId = seenNextPlaceholders.get(ph);
+      if (duplicateGrantId !== undefined) {
+        reasons.push(
+          `owner replace cannot reuse placeholder across grants "${duplicateGrantId}" and "${nextGrant.grant_id}" (§7.2)`,
+        );
+        break;
+      }
+      seenNextPlaceholders.set(ph, nextGrant.grant_id);
     }
 
     const prev = existingById.get(nextGrant.grant_id);

@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
-import { createServer } from "node:http";
-import net from "node:net";
+import {
+  type KeyObject,
+  generateKeyPairSync,
+  randomBytes,
+  sign as cryptoSign,
+} from "node:crypto";
+import { type Server, createServer } from "node:http";
+import net, { type AddressInfo, type Socket } from "node:net";
 import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 
+import type { ScbGrant } from "@scb/core";
 import {
+  type UpstreamNodeRequest,
   UpstreamSsrfBlockedError,
+  type UpstreamNodeTransport,
   createInMemorySessionGrantStore,
   createNodeHttpsUpstreamTransport,
   createSandboxOidcVerifier,
@@ -26,7 +34,13 @@ const SESSION_ID = "sbx_session_initial_001";
 const NOW_MS = Date.parse("2026-12-20T00:00:00.000Z");
 const EXPIRES_AT = new Date(NOW_MS + 300_000).toISOString();
 
-function makeRsaKeypair(kid) {
+function getServerPort(server: Server): number {
+  const addr = server.address();
+  assert.ok(addr && typeof addr !== "string", "expected TCP AddressInfo");
+  return (addr as AddressInfo).port;
+}
+
+function makeRsaKeypair(kid: string) {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
   });
@@ -34,7 +48,11 @@ function makeRsaKeypair(kid) {
   return { kid, jwk, privateKey };
 }
 
-function signJwt(header, payload, privateKey) {
+function signJwt(
+  header: Record<string, unknown>,
+  payload: Record<string, unknown>,
+  privateKey: KeyObject,
+): string {
   const h = Buffer.from(JSON.stringify(header)).toString("base64url");
   const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
   const input = `${h}.${p}`;
@@ -42,7 +60,7 @@ function signJwt(header, payload, privateKey) {
   return `${input}.${sig.toString("base64url")}`;
 }
 
-function makeSandboxClaims(overrides = {}) {
+function makeSandboxClaims(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   const nowSec = Math.floor(NOW_MS / 1000);
   return {
     iss: `https://oidc.vercel.com/${TEAM_ID}`,
@@ -59,7 +77,7 @@ function makeSandboxClaims(overrides = {}) {
   };
 }
 
-function makeBearerGrant(secretValue, overrides = {}) {
+function makeBearerGrant(secretValue: string, overrides: Partial<ScbGrant> = {}): ScbGrant {
   return {
     spec_version: "0.1",
     grant_id: "gr-bearer",
@@ -96,7 +114,7 @@ function makeBearerGrant(secretValue, overrides = {}) {
   };
 }
 
-function makeApiKeyGrant() {
+function makeApiKeyGrant(): ScbGrant {
   return {
     spec_version: "0.1",
     grant_id: "gr-apikey",
@@ -122,7 +140,7 @@ function makeApiKeyGrant() {
   };
 }
 
-function makeGitBasicGrant() {
+function makeGitBasicGrant(): ScbGrant {
   return {
     spec_version: "0.1",
     grant_id: "gr-git",
@@ -148,17 +166,23 @@ function makeGitBasicGrant() {
   };
 }
 
-function sendRawHttp1Request(sock, rawRequest) {
+interface RawHttp1Response {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+function sendRawHttp1Request(sock: Socket, rawRequest: string): Promise<RawHttp1Response> {
   return new Promise((resolve, reject) => {
     let buf = Buffer.alloc(0);
-    const onData = (chunk) => {
+    const onData = (chunk: Buffer) => {
       buf = Buffer.concat([buf, chunk]);
       const sep = buf.indexOf("\r\n\r\n");
       if (sep === -1) return;
       const head = buf.slice(0, sep).toString("utf8");
       const lines = head.split("\r\n");
-      const status = Number(lines[0].split(" ")[1]);
-      const headers = {};
+      const status = Number((lines[0] ?? "").split(" ")[1]);
+      const headers: Record<string, string> = {};
       let contentLength = 0;
       for (const line of lines.slice(1)) {
         const idx = line.indexOf(":");
@@ -178,7 +202,7 @@ function sendRawHttp1Request(sock, rawRequest) {
         });
       }
     };
-    const onErr = (err) => {
+    const onErr = (err: Error) => {
       cleanup();
       reject(err);
     };
@@ -311,7 +335,9 @@ describe("sealSessionState & openSessionState (AES-256-GCM AAD-bound)", () => {
       activeKid: "k2",
       keys: { k1, k2 },
     });
-    assert.equal(opened.grants[0].bindings.token.secret.value, "secret_sealed_v1");
+    const openedSecret = opened.grants[0]?.bindings["token"]?.secret;
+    assert.equal(openedSecret?.kind, "inline");
+    assert.equal(openedSecret.value, "secret_sealed_v1");
     assert.equal(opened.expectedSandboxName, "agent-sandbox-1");
 
     // Replaying keyA's sealed blob under keyB fails AAD verification.
@@ -350,7 +376,10 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
       true,
     );
     const st = await store.getSessionState(key);
-    assert.equal(st.grants[0].bindings.token.secret.value, "secret_alpha_2");
+    assert.ok(st);
+    const rotatedSecret = st.grants[0]?.bindings["token"]?.secret;
+    assert.equal(rotatedSecret?.kind, "inline");
+    assert.equal(rotatedSecret.value, "secret_alpha_2");
 
     // Widening endpoint fails closed on automated refresh AND on Owner Replace reusing the active placeholder.
     const widened = makeBearerGrant("secret_alpha_3");
@@ -373,7 +402,7 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
     assert.equal(resurrectSame.error, "scb_grant_conflict");
 
     const freshPlaceholderGrant = makeBearerGrant("secret_alpha_5");
-    freshPlaceholderGrant.bindings.token.placeholder =
+    freshPlaceholderGrant.bindings["token"]!.placeholder =
       "scb_ph_v1_proxyBearerFreshPlaceholder09";
     const resurrectFresh = store.upsertSessionGrant(key, freshPlaceholderGrant);
     assert.equal(resurrectFresh.ok, false);
@@ -391,8 +420,9 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
     const reapplyRes = store.putSessionGrants(key, [freshPlaceholderGrant]);
     assert.equal(reapplyRes.ok, true);
     const afterReapply = await store.getSessionState(key);
+    assert.ok(afterReapply);
     assert.equal(
-      afterReapply.tombstones.some((t) =>
+      (afterReapply.tombstones ?? []).some((t) =>
         t.placeholders.includes("scb_ph_v1_proxyBearerTestPlaceholder01"),
       ),
       true,
@@ -400,7 +430,10 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
 
     // Subsequent automated refresh on the newly active grant succeeds.
     const refreshedAfterReapply = structuredClone(freshPlaceholderGrant);
-    refreshedAfterReapply.bindings.token.secret.value = "secret_alpha_6";
+    refreshedAfterReapply.bindings["token"]!.secret = {
+      kind: "inline",
+      value: "secret_alpha_6",
+    };
     assert.equal(
       store.upsertSessionGrant(key, refreshedAfterReapply).ok,
       true,
@@ -413,27 +446,27 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
       sessionId: "sbx_session_placeholder_swap",
     };
     const grantA = makeBearerGrant("secret_a_1", { grant_id: "gr-a" });
-    grantA.profile.credentials[0].env = ["API_TOKEN_A"];
-    grantA.bindings.token.placeholder = "scb_ph_v1_swapPlaceholderAlpha000001";
+    grantA.profile.credentials[0]!.env = ["API_TOKEN_A"];
+    grantA.bindings["token"]!.placeholder = "scb_ph_v1_swapPlaceholderAlpha000001";
     grantA.profile.endpoints = [{ host: "a.example.test", port: 443 }];
     const grantB = makeBearerGrant("secret_b_1", { grant_id: "gr-b" });
-    grantB.profile.credentials[0].env = ["API_TOKEN_B"];
-    grantB.bindings.token.placeholder = "scb_ph_v1_swapPlaceholderBravo000001";
+    grantB.profile.credentials[0]!.env = ["API_TOKEN_B"];
+    grantB.bindings["token"]!.placeholder = "scb_ph_v1_swapPlaceholderBravo000001";
     grantB.profile.endpoints = [{ host: "b.example.test", port: 443 }];
     assert.equal(store.putSessionGrants(swapKey, [grantA, grantB]).ok, true);
 
     const swappedA = structuredClone(grantA);
-    swappedA.bindings.token.placeholder = grantB.bindings.token.placeholder;
+    swappedA.bindings["token"]!.placeholder = grantB.bindings["token"]!.placeholder;
     swappedA.profile.endpoints = [{ host: "*.example.test", port: 443 }];
     const swappedB = structuredClone(grantB);
-    swappedB.bindings.token.placeholder = grantA.bindings.token.placeholder;
+    swappedB.bindings["token"]!.placeholder = grantA.bindings["token"]!.placeholder;
     swappedB.profile.endpoints = [{ host: "*.example.test", port: 443 }];
     const swapRes = store.putSessionGrants(swapKey, [swappedA, swappedB]);
     assert.equal(swapRes.ok, false);
     assert.equal(swapRes.error, "scb_grant_conflict");
 
     const migratedC = makeBearerGrant("secret_c_wide", { grant_id: "gr-c" });
-    migratedC.bindings.token.placeholder = grantA.bindings.token.placeholder;
+    migratedC.bindings["token"]!.placeholder = grantA.bindings["token"]!.placeholder;
     migratedC.profile.endpoints = [{ host: "*.example.test", port: 443 }];
     const migrateRes = store.putSessionGrants(swapKey, [migratedC]);
     assert.equal(migrateRes.ok, false);
@@ -441,11 +474,12 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
 
     // Original grants and tombstones remain untouched after rejected swaps/migrations.
     const afterRejectedSwap = await store.getSessionState(swapKey);
+    assert.ok(afterRejectedSwap);
     assert.deepEqual(
       afterRejectedSwap.grants.map((g) => g.grant_id),
       ["gr-a", "gr-b"],
     );
-    assert.equal(afterRejectedSwap.tombstones.length, 0);
+    assert.equal((afterRejectedSwap.tombstones ?? []).length, 0);
 
     // Automated refresh also cannot revive a revoked mode="inject" grant.
     const injectKey = {
@@ -453,7 +487,7 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
       projectId: PROJECT_ID,
       sessionId: "sbx_session_inject_revoke",
     };
-    const injectGrant = {
+    const injectGrant: ScbGrant = {
       spec_version: "0.1",
       grant_id: "gr-inject",
       mode: "inject",
@@ -536,9 +570,16 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
       true,
     );
 
-    const capturedUpstream = [];
-    const upstreamTransport = async (req) => {
-      const chunks = [];
+    const capturedUpstream: Array<{
+      method: string;
+      host: string;
+      port: number;
+      path: string;
+      headers: ReadonlyArray<readonly [string, string]>;
+      body: string;
+    }> = [];
+    const upstreamTransport: UpstreamNodeTransport = async (req: UpstreamNodeRequest) => {
+      const chunks: Buffer[] = [];
       for await (const chunk of req.body) {
         chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
       }
@@ -570,7 +611,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
         upstreamHost: req.host,
         upstreamPath: req.path,
         upstreamHeaders: Object.fromEntries(
-          req.headers.map(([k, v]) => [k.toLowerCase(), v]),
+          req.headers.map(([k, v]: readonly [string, string]) => [k.toLowerCase(), v]),
         ),
         upstreamBody: bodyStr,
       });
@@ -598,8 +639,8 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     const server = createServer((req, res) => {
       void handler(req, res);
     });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = server.address().port;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = getServerPort(server);
 
     const validJwt = signJwt(
       { alg: "RS256", kid: "kid-1" },
@@ -608,7 +649,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     );
 
     const sock = net.createConnection({ host: "127.0.0.1", port });
-    await new Promise((resolve) => sock.once("connect", resolve));
+    await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
 
     try {
       // 1. First keep-alive request: substitutes secret_v1, scrubs internal headers, preserves body (SCB-11).
@@ -850,7 +891,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
       });
     } finally {
       sock.destroy();
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
@@ -923,8 +964,8 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     const server = createServer((req, res) => {
       void handler(req, res);
     });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = server.address().port;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = getServerPort(server);
     const validJwt = signJwt(
       { alg: "RS256", kid: "kid-1" },
       makeSandboxClaims(),
@@ -933,10 +974,10 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
 
     try {
       const sock = net.createConnection({ host: "127.0.0.1", port });
-      await new Promise((resolve) => sock.once("connect", resolve));
-      const chunks = [];
+      await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+      const chunks: Buffer[] = [];
       sock.on("data", (chunk) => chunks.push(chunk));
-      const closed = new Promise((resolve) => sock.once("close", resolve));
+      const closed = new Promise<void>((resolve) => sock.once("close", () => resolve()));
       sock.write(
         [
           "GET /v1/egress HTTP/1.1",
@@ -959,7 +1000,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
         "aborted upstream stream must not terminate cleanly with final chunk",
       );
     } finally {
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
@@ -982,8 +1023,8 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     const server = createServer((req, res) => {
       void handler(req, res);
     });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = server.address().port;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = getServerPort(server);
     const validJwt = signJwt(
       { alg: "RS256", kid: "kid-1" },
       makeSandboxClaims(),
@@ -991,7 +1032,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     );
 
     const sock = net.createConnection({ host: "127.0.0.1", port });
-    await new Promise((resolve) => sock.once("connect", resolve));
+    await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
     try {
       const res = await sendRawHttp1Request(
         sock,
@@ -1011,7 +1052,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
       assert.deepEqual(JSON.parse(res.body), { error: "scb_store_error" });
     } finally {
       sock.destroy();
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 
@@ -1040,8 +1081,8 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     const server = createServer((req, res) => {
       void handler(req, res);
     });
-    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const port = server.address().port;
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = getServerPort(server);
     const validJwt = signJwt(
       { alg: "RS256", kid: "kid-1" },
       makeSandboxClaims(),
@@ -1049,7 +1090,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
     );
 
     const sock = net.createConnection({ host: "127.0.0.1", port });
-    await new Promise((resolve) => sock.once("connect", resolve));
+    await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
     try {
       const res = await sendRawHttp1Request(
         sock,
@@ -1070,7 +1111,7 @@ describe("createVercelSandboxNodeHandler (end-to-end HTTP/1.1 wire & keep-alive)
       assert.deepEqual(JSON.parse(res.body), { error: "scb_upstream_failed" });
     } finally {
       sock.destroy();
-      await new Promise((resolve) => server.close(resolve));
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
 });
@@ -1086,8 +1127,14 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
     };
     store.putSessionGrants(sessionKey, [makeBearerGrant("secret_fetch_v1")]);
 
-    const seenUpstream = [];
-    const upstreamFetch = async (url, init) => {
+    const seenUpstream: Array<{
+      url: string;
+      redirect: RequestRedirect | undefined;
+      auth: string | null;
+      oidc: string | null;
+    }> = [];
+    const upstreamFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       seenUpstream.push({
         url,
         redirect: init?.redirect,
@@ -1128,10 +1175,10 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
     );
     assert.equal(okRes.status, 200);
     assert.equal(seenUpstream.length, 1);
-    assert.equal(seenUpstream[0].url, "https://api.example.test/v1/items/42?a=1");
-    assert.equal(seenUpstream[0].redirect, "manual");
-    assert.equal(seenUpstream[0].auth, "Bearer secret_fetch_v1");
-    assert.equal(seenUpstream[0].oidc, null);
+    assert.equal(seenUpstream[0]?.url, "https://api.example.test/v1/items/42?a=1");
+    assert.equal(seenUpstream[0]?.redirect, "manual");
+    assert.equal(seenUpstream[0]?.auth, "Bearer secret_fetch_v1");
+    assert.equal(seenUpstream[0]?.oidc, null);
 
     // SCB-16 raw path traversal works cleanly on Web Fetch adapter!
     const travRes = await handler(
@@ -1205,7 +1252,7 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
       }),
     );
     assert.equal(ptRes.status, 200);
-    assert.equal(seenUpstream[1].auth, null);
+    assert.equal(seenUpstream[1]?.auth, null);
 
     // Strips Content-Encoding and Content-Length when upstream response carries Content-Encoding.
     const compressedHandler = createVercelSandboxFetchHandler({

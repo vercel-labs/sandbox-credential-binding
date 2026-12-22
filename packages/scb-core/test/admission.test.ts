@@ -22,43 +22,74 @@ const CONFORMANCE_DIR = path.join(REPO_ROOT, "conformance/v0.1");
 const ADMISSION_CASES_PATH = path.join(CONFORMANCE_DIR, "admission/cases.json");
 const LIFECYCLE_CASES_PATH = path.join(CONFORMANCE_DIR, "lifecycle/cases.json");
 
+type JsonSchema = {
+  $ref?: string;
+  const?: unknown;
+  enum?: unknown[];
+  type?: string | string[];
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  format?: string;
+  minimum?: number;
+  maximum?: number;
+  minItems?: number;
+  items?: JsonSchema;
+  required?: string[];
+  properties?: Record<string, JsonSchema>;
+  patternProperties?: Record<string, JsonSchema>;
+  propertyNames?: JsonSchema;
+  additionalProperties?: boolean | JsonSchema;
+  allOf?: JsonSchema[];
+  oneOf?: JsonSchema[];
+  not?: JsonSchema;
+  if?: JsonSchema;
+  then?: JsonSchema;
+  else?: JsonSchema;
+  [key: string]: unknown;
+};
+
 const PROFILE_SCHEMA = JSON.parse(
   fs.readFileSync(path.join(SCHEMA_DIR, "profile.schema.json"), "utf8"),
-);
+) as JsonSchema;
 const AUTHORING_GRANT_SCHEMA = JSON.parse(
   fs.readFileSync(path.join(SCHEMA_DIR, "authoring-grant.schema.json"), "utf8"),
-);
+) as JsonSchema;
 const RESOLVED_GRANT_SCHEMA = JSON.parse(
   fs.readFileSync(path.join(SCHEMA_DIR, "resolved-grant.schema.json"), "utf8"),
-);
+) as JsonSchema;
 
-const SCHEMAS_BY_FILE = {
+const SCHEMAS_BY_FILE: Record<string, JsonSchema> = {
   "profile.schema.json": PROFILE_SCHEMA,
   "authoring-grant.schema.json": AUTHORING_GRANT_SCHEMA,
   "resolved-grant.schema.json": RESOLVED_GRANT_SCHEMA,
 };
 
-function resolveJsonPointer(doc, pointer) {
+function resolveJsonPointer(doc: JsonSchema, pointer: string): JsonSchema {
   if (!pointer || pointer === "/") return doc;
   const parts = pointer
     .replace(/^\//, "")
     .split("/")
     .map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
-  let cur = doc;
+  let cur: unknown = doc;
   for (const part of parts) {
     if (cur === null || typeof cur !== "object" || !(part in cur)) {
       throw new Error(`Unresolved JSON pointer #${pointer}`);
     }
-    cur = cur[part];
+    cur = (cur as Record<string, unknown>)[part];
   }
-  return cur;
+  return cur as JsonSchema;
 }
 
 /**
  * Zero-dependency JSON Schema Draft 2020-12 structural evaluator covering every
  * keyword used by schema/v0.1/*.schema.json.
  */
-function validateAgainstSchema(value, schema, rootSchema) {
+function validateAgainstSchema(
+  value: unknown,
+  schema: JsonSchema,
+  rootSchema: JsonSchema,
+): boolean {
   if (schema.$ref) {
     const [filePart, pointerPart] = schema.$ref.split("#");
     const targetRoot = filePart ? SCHEMAS_BY_FILE[filePart] : rootSchema;
@@ -121,7 +152,7 @@ function validateAgainstSchema(value, schema, rootSchema) {
     }
 
     const props = schema.properties ?? {};
-    const patProps = schema.patternProperties
+    const patProps: Array<[RegExp, JsonSchema]> = schema.patternProperties
       ? Object.entries(schema.patternProperties).map(([p, s]) => [new RegExp(p), s])
       : [];
 
@@ -130,9 +161,12 @@ function validateAgainstSchema(value, schema, rootSchema) {
         return false;
       }
       let matched = false;
-      if (Object.prototype.hasOwnProperty.call(props, k)) {
+      const propSchema = Object.prototype.hasOwnProperty.call(props, k)
+        ? props[k]
+        : undefined;
+      if (propSchema !== undefined) {
         matched = true;
-        if (!validateAgainstSchema(v, props[k], rootSchema)) return false;
+        if (!validateAgainstSchema(v, propSchema, rootSchema)) return false;
       }
       for (const [re, subSchema] of patProps) {
         if (re.test(k)) {
@@ -193,12 +227,15 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
 
   it("exports canonical SCB_ERROR_CODES including scb_upstream_failed (§8.1)", () => {
     assert.ok(SCB_ERROR_CODES.includes("scb_upstream_failed"));
-    assert.equal(SCB_ERROR_CODES.includes("scb_upstream_error"), false);
+    assert.equal(
+      (SCB_ERROR_CODES as readonly string[]).includes("scb_upstream_error"),
+      false,
+    );
   });
 
   for (const testCase of admissionCorpus.cases) {
     it(`${testCase.id}: ${testCase.name}`, () => {
-      const schemaMatchesAll = testCase.grants.every((g) =>
+      const schemaMatchesAll = testCase.grants.every((g: unknown) =>
         validateAgainstSchema(g, RESOLVED_GRANT_SCHEMA, RESOLVED_GRANT_SCHEMA),
       );
       assert.equal(
@@ -212,7 +249,7 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
       });
 
       assert.equal(res.ok, testCase.expected.ok, `${testCase.id}: validator ok mismatch (${JSON.stringify(res)})`);
-      if (testCase.expected.ok) {
+      if (res.ok) {
         assert.deepEqual(
           res.required_capabilities,
           testCase.expected.required_capabilities,
@@ -253,9 +290,9 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
           ).toISOString();
           delete grant.expires_at_offset_sec;
         }
-        const hasRef = Object.values(grant.bindings ?? {}).some(
-          (b) => b?.secret?.kind === "ref",
-        );
+        const hasRef = Object.values(
+          (grant.bindings ?? {}) as Record<string, { secret?: { kind?: string } }>,
+        ).some((b) => b?.secret?.kind === "ref");
         if (hasRef) {
           assert.equal(
             validateAgainstSchema(grant, AUTHORING_GRANT_SCHEMA, AUTHORING_GRANT_SCHEMA),
@@ -288,8 +325,9 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
     for (const testCase of lifecycleCorpus.cases) {
       const grantsToCheck = [
         ...(testCase.initial_grants ?? []),
-        ...(testCase.steps ?? []).flatMap((s) =>
-          s.grant ? [s.grant] : (s.grants ?? []),
+        ...(testCase.steps ?? []).flatMap(
+          (s: { grant?: unknown; grants?: unknown[] }) =>
+            s.grant ? [s.grant] : (s.grants ?? []),
         ),
       ];
       for (const grant of grantsToCheck) {
@@ -433,7 +471,7 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
     assert.equal(JSON.stringify(res).includes("AKIA1234"), false);
 
     // Valid aws_sigv4 with wildcard region still passes.
-    baseAws.profile.credentials[0].placements[0] = {
+    baseAws.profile.credentials[0]!.placements[0] = {
       kind: "aws_sigv4",
       service: "s3",
       region: "*",

@@ -21,10 +21,10 @@ use:
 
 - [`spec/sandbox-credential-binding-v0.1.md`](spec/sandbox-credential-binding-v0.1.md) — Normative v0.1 draft specification.
 - [`schema/v0.1/`](schema/v0.1/) — Canonical JSON Schema (Draft 2020-12) definitions for Profiles, Authoring Grants, and Resolved Proxy Grants.
-- [`rfcs/`](rfcs/) — Design RFCs (including [RFC 0001: Vercel Sandbox `NetworkPolicy` lowering](rfcs/0001-vercel-sandbox-lowering.md)).
+- [`rfcs/`](rfcs/) — Design RFCs (including [RFC 0002: Session-Scoped `forwardURL` Proxy for Vercel Sandbox](rfcs/0002-vercel-sandbox-forward-proxy.md) and the withdrawn [RFC 0001](rfcs/0001-vercel-sandbox-lowering.md)).
 - [`conformance/v0.1/`](conformance/v0.1/) — Declarative JSON conformance vectors (`SCB-01.json`–`SCB-21.json`) and admission validation corpus (`admission/cases.json`).
-- [`packages/scb-core/`](packages/scb-core/) — Zero-dependency TypeScript core types, strict validator, placeholder minter, and glob/host utilities.
-- [`packages/vercel-sandbox-adapter/`](packages/vercel-sandbox-adapter/) — Zero-dependency TypeScript lowering adapter from SCB v0.1 grants to `@vercel/sandbox@5.1.0` `NetworkPolicy`.
+- [`packages/scb-core/`](packages/scb-core/) — Zero-dependency TypeScript core types, strict validator, HTTP request evaluator, `ScbSessionBinder` interface, placeholder minter, and glob/host utilities.
+- [`packages/vercel-sandbox-adapter/`](packages/vercel-sandbox-adapter/) — Zero-dependency TypeScript RFC 0002 adapter for `@vercel/sandbox@5.1.0`: secret-free `forwardURL` compiler, `createForwardedScbBinder`, and session-scoped OIDC egress proxy (`@scb/vercel-sandbox-adapter/proxy`).
 - [`site/`](site/) — Documentation website (Next.js + Geistdocs/Fumadocs).
 - [`locald.toml`](locald.toml) — Optional local dev preview configuration (`https://scb.localhost`).
 

@@ -6,8 +6,8 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   DEFAULT_EVALUATOR_CAPABILITIES,
   evaluateScbHttpRequest,
-} from "../../../scb-core/src/index.ts";
-import type { ScbRawHeader } from "../../../scb-core/src/types.ts";
+  type ScbRawHeader,
+} from "@scb/core";
 import { createSandboxOidcVerifier } from "./oidc.ts";
 import type {
   SandboxOidcVerifier,

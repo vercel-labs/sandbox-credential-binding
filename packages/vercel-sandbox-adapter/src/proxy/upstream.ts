@@ -4,8 +4,7 @@
 import { lookup as dnsLookup } from "node:dns";
 import { request as httpsRequest } from "node:https";
 import { isIP, isIPv4, isIPv6 } from "node:net";
-import { hostMatchesPattern } from "../../../scb-core/src/index.ts";
-import type { ScbRawHeader } from "../../../scb-core/src/types.ts";
+import { hostMatchesPattern, type ScbRawHeader } from "@scb/core";
 import type {
   UpstreamNodeRequest,
   UpstreamNodeResponse,

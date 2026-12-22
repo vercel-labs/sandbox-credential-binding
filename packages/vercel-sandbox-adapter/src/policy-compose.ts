@@ -1,27 +1,25 @@
-// First-match-wins host rule stack and outer `basePolicy` composition (SCB §3.1)
-// for @vercel/sandbox@5.1.0 NetworkPolicy.
+// Outer `basePolicy` composition (SCB §3.1) and per-host `forwardURL` rule
+// emission for @vercel/sandbox@5.1.0 NetworkPolicy (RFC 0002).
 //
 // Per-host rule order is structurally fixed here:
 //   0. Outer `basePolicy` `response` rules (direct and inherited from covering
-//      wildcards) so lowered SCB rules never preempt outer synthetic responses.
-//   1. Lowered `match-headers` rules (allow transforms + trailing catch-all 403,
-//      or expired/revoked 403 tombstones).
-//   2. Lowered `inject` rules (merged multi-header transforms grouped per exact
-//      `(method, path)` match so same-host multi-credential grants sharing
-//      identical allowRules collapse into one transform rule).
+//      wildcards) so SCB forwarding rules never preempt outer synthetic responses.
+//   1. Secret-free `forwardURL` rule forwarding bound host egress to the SCB proxy.
 
 import {
   hostPatternCovers,
   hostsOverlap,
   isValidHostPattern,
-} from "../../scb-core/src/index.ts";
-import { asciiCompare } from "./normalize.ts";
+} from "@scb/core";
 import type {
   NetworkPolicy,
-  NetworkPolicyMatch,
   NetworkPolicyObject,
   NetworkPolicyRule,
 } from "./types.ts";
+
+export function asciiCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -150,7 +148,7 @@ function isResponseRule(rule: NetworkPolicyRule): boolean {
 /**
  * Returns true if any outer `basePolicy` response rule covering an active SCB
  * host matches on `path` (meaning v5's raw-path matcher can be bypassed via
- * `%2e%2e` or `//` while still reaching the SCB credential transform).
+ * `%2e%2e` or `//` before the SCB proxy canonicalizes the path).
  */
 export function hasOuterPathScopedResponseRules(
   activeHosts: ReadonlySet<string>,
@@ -202,14 +200,9 @@ function outerSpecificityCompare(a: string, b: string): number {
   return asciiCompare(a, b);
 }
 
-function toSafeHeaderRecord(entries: ReadonlyMap<string, string>): Record<string, string> {
-  const sorted = [...entries.entries()].sort((a, b) => asciiCompare(a[0], b[0]));
-  return Object.fromEntries(sorted);
-}
-
 /**
  * Checks SCB §3.1 outer firewall compatibility before emitting rules:
- * - Active lowered hosts must be covered by `basePolicy` unless
+ * - Active forwarded hosts must be covered by `basePolicy` unless
  *   `widenOuterPolicy: true` is explicitly passed.
  * - Overlapping outer non-response rules (`transform` or `forwardURL`) ALWAYS
  *   fail closed — even when `widenOuterPolicy: true` — because widening an
@@ -277,14 +270,13 @@ export function checkOuterPolicyCompatibility(
         return {
           ok: false,
           reasons: [
-            `basePolicy.allow["${outerKey}"] contains existing non-response rules (transform/forwardURL) that overlap lowered SCB host "${activeHost}"; widening the allow-list cannot safely override or preempt outer transforms or forwardURL routes`,
+            `basePolicy.allow["${outerKey}"] contains existing non-response rules (transform/forwardURL) that overlap forwarded SCB host "${activeHost}"; widening the allow-list cannot safely override or preempt outer transforms or forwardURL routes`,
           ],
         };
       }
       // If a wildcard SCB grant overlaps a narrower outer key (even with empty
       // rules `[]`), exact/narrower host keys exclusively shadow wildcards on
-      // @vercel/sandbox@5.1.0, silently bypassing SCB allow/catch-all/tombstone
-      // rules on that host.
+      // @vercel/sandbox@5.1.0, silently bypassing SCB forwarding on that host.
       if (
         outerKey !== "*" &&
         outerKey !== activeHost &&
@@ -303,116 +295,23 @@ export function checkOuterPolicyCompatibility(
   return { ok: true };
 }
 
-type MergedInjectBucket = {
-  match: NetworkPolicyMatch | undefined;
-  headers: Map<string, string>;
-};
-
 export class HostRuleLayers {
-  private readonly matchHeaders = new Map<string, NetworkPolicyRule[]>();
-  private readonly mergedInject = new Map<string, Map<string, MergedInjectBucket>>();
   private readonly forwardRules = new Map<string, string>();
-
-  addMatchHeader(host: string, rule: NetworkPolicyRule): void {
-    let arr = this.matchHeaders.get(host);
-    if (!arr) {
-      arr = [];
-      this.matchHeaders.set(host, arr);
-    }
-    arr.push(rule);
-  }
 
   addForwardRule(host: string, forwardURL: string): void {
     this.forwardRules.set(host, forwardURL);
   }
 
-  mergeFrom(other: HostRuleLayers): void {
-    for (const [host, rules] of other.matchHeaders.entries()) {
-      for (const rule of rules) {
-        this.addMatchHeader(host, rule);
-      }
-    }
-    for (const [host, byMatch] of other.mergedInject.entries()) {
-      for (const bucket of byMatch.values()) {
-        for (const [wireName, value] of bucket.headers.entries()) {
-          this.addInjectHeader(host, bucket.match, wireName, value);
-        }
-      }
-    }
-    for (const [host, url] of other.forwardRules.entries()) {
-      this.addForwardRule(host, url);
-    }
-  }
-
   /**
-   * Accumulates `inject` headers on the same `(host, match)` into one
-   * multi-header `transform` rule under first-match-wins evaluation.
-   */
-  addInjectHeader(
-    host: string,
-    match: NetworkPolicyMatch | undefined,
-    wireName: string,
-    value: string,
-  ): void {
-    let byMatch = this.mergedInject.get(host);
-    if (!byMatch) {
-      byMatch = new Map<string, MergedInjectBucket>();
-      this.mergedInject.set(host, byMatch);
-    }
-    const canonicalMatch =
-      match && match.method && match.method.length > 0
-        ? { ...match, method: [...new Set(match.method)].sort(asciiCompare) }
-        : match;
-    const key = canonicalMatch
-      ? JSON.stringify(canonicalMatch)
-      : "__UNGUARDED__";
-    let bucket = byMatch.get(key);
-    if (!bucket) {
-      bucket = { match: canonicalMatch, headers: new Map<string, string>() };
-      byMatch.set(key, bucket);
-    }
-    bucket.headers.set(wireName, value);
-  }
-
-  /**
-   * Flattens all lowered layers in deterministic first-match-wins order for
-   * every host that actually emits at least one rule. Never emits empty `[]`
-   * host entries (which would shadow outer wildcard denials on v5).
+   * Flattens forwarded per-host rules in deterministic order. Never emits empty
+   * `[]` host entries (which would shadow outer wildcard denials on v5).
    */
   toLoweredHostRulesMap(): Map<string, NetworkPolicyRule[]> {
-    const allHosts = new Set<string>([
-      ...this.matchHeaders.keys(),
-      ...this.mergedInject.keys(),
-      ...this.forwardRules.keys(),
-    ]);
-
     const out = new Map<string, NetworkPolicyRule[]>();
-    for (const host of [...allHosts].sort(asciiCompare)) {
-      const rules: NetworkPolicyRule[] = [
-        ...(this.matchHeaders.get(host) ?? []),
-      ];
-
-      const injectByMatch = this.mergedInject.get(host);
-      if (injectByMatch) {
-        for (const bucket of injectByMatch.values()) {
-          if (bucket.headers.size === 0) {
-            continue;
-          }
-          const headers = toSafeHeaderRecord(bucket.headers);
-          rules.push({
-            ...(bucket.match ? { match: bucket.match } : {}),
-            transform: [{ headers }],
-          });
-        }
-      }
-
+    for (const host of [...this.forwardRules.keys()].sort(asciiCompare)) {
       const forwardURL = this.forwardRules.get(host);
       if (forwardURL !== undefined) {
-        rules.push({ forwardURL });
-      }
-
-      if (rules.length > 0) {
-        out.set(host, rules);
+        out.set(host, [{ forwardURL }]);
       }
     }
     return out;
@@ -428,9 +327,9 @@ export class HostRuleLayers {
 }
 
 /**
- * Composes lowered per-host SCB rules with an optional outer `basePolicy`,
- * placing outer `response` rules (direct and wildcard-inherited) ahead of
- * lowered SCB rules and never inserting empty exact-host entries.
+ * Composes per-host SCB `forwardURL` rules with an optional outer `basePolicy`,
+ * placing outer `response` rules (direct and wildcard-inherited) ahead of SCB
+ * rules and never inserting empty exact-host entries.
  */
 export function composeNetworkPolicy(
   layers: HostRuleLayers,

@@ -13,6 +13,9 @@
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "skipLibCheck": true,
+    "paths": {
+      "@scb/core": ["../scb-core/src/index.ts"]
+    },
     "typeRoots": ["../../site/node_modules/@types"],
     "types": ["node"]
   },

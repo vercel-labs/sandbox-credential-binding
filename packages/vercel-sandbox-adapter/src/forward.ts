@@ -1,16 +1,17 @@
-// Tier 2 (`forwardURL`) secret-free compiler for @vercel/sandbox@5.1.0 (RFC 0002).
+// Secret-free `forwardURL` compiler for @vercel/sandbox@5.1.0 (RFC 0002).
 
 import {
   DEFAULT_EVALUATOR_CAPABILITIES,
   computeRequiredCapabilities,
   hostPatternCovers,
   hostsOverlap,
+  renderScbGuestArtifacts,
   sortCapabilities,
   validateScbGrantBatch,
-} from "../../scb-core/src/index.ts";
-import { asciiCompare } from "./normalize.ts";
+} from "@scb/core";
 import {
   HostRuleLayers,
+  asciiCompare,
   checkOuterPolicyCompatibility,
   composeNetworkPolicy,
   hasOuterPathScopedResponseRules,
@@ -20,15 +21,11 @@ import type {
   ForwardLowerFailure,
   ForwardLowerOptions,
   ForwardLowerResult,
-  LoweredDegradation,
-  LoweredGrantSummary,
-  LoweredGuestFile,
+  ForwardNotice,
   NetworkPolicy,
   ScbCapability,
   ScbGrant,
 } from "./types.ts";
-
-const DEFAULT_FILE_MODE = 0o600;
 
 export function validateForwardUrl(
   rawUrl: unknown,
@@ -36,7 +33,10 @@ export function validateForwardUrl(
   | { ok: true; normalizedUrl: string; proxyHost: string }
   | { ok: false; reason: string } {
   if (typeof rawUrl !== "string" || rawUrl.trim().length === 0) {
-    return { ok: false, reason: "forwardURL must be a non-empty https:// URL string" };
+    return {
+      ok: false,
+      reason: "forwardURL must be a non-empty https:// URL string",
+    };
   }
   let parsed: URL;
   try {
@@ -88,7 +88,11 @@ function checkDirectProxyHostExposure(
     }
   }
 
-  if (allowDirectProxyHost || basePolicy === undefined || basePolicy === "deny-all") {
+  if (
+    allowDirectProxyHost ||
+    basePolicy === undefined ||
+    basePolicy === "deny-all"
+  ) {
     return { ok: true, wildcardReachable: false };
   }
 
@@ -120,96 +124,16 @@ function checkDirectProxyHostExposure(
   return { ok: true, wildcardReachable: wildcardStar };
 }
 
-export function buildGuestArtifactsFromGrants(
-  grants: readonly ScbGrant[],
-  nowMs: number,
-): {
-  guestEnv: Record<string, string>;
-  guestFiles: LoweredGuestFile[];
-  summaries: LoweredGrantSummary[];
-  nextExpiryMs: number | null;
-} {
-  const envEntries: Array<[string, string]> = [];
-  const guestFiles: LoweredGuestFile[] = [];
-  const summaries: LoweredGrantSummary[] = [];
-  let nextExpiryMs: number | null = null;
-
-  for (const grant of grants) {
-    const mode = grant.mode ?? "placeholder";
-    const expiresAtMs =
-      grant.expires_at === null ? null : Date.parse(grant.expires_at);
-    const expired = expiresAtMs !== null && nowMs >= expiresAtMs;
-    const ttlMs =
-      expiresAtMs !== null ? Math.max(0, expiresAtMs - nowMs) : null;
-    if (expiresAtMs !== null && !expired) {
-      if (nextExpiryMs === null || expiresAtMs < nextExpiryMs) {
-        nextExpiryMs = expiresAtMs;
-      }
-    }
-
-    const hosts = [...new Set(grant.profile.endpoints.map((ep) => ep.host))].sort(
-      asciiCompare,
-    );
-
-    summaries.push({
-      grantId: grant.grant_id,
-      profileId: grant.profile.id,
-      mode,
-      hosts,
-      expiresAt: grant.expires_at,
-      expiresAtMs,
-      ttlMs,
-      expired,
-    });
-
-    if (mode !== "placeholder") {
-      continue;
-    }
-
-    for (const cred of grant.profile.credentials) {
-      const binding = grant.bindings[cred.id];
-      if (!binding || !binding.placeholder) {
-        continue;
-      }
-      const placeholder = binding.placeholder;
-      if (cred.env) {
-        for (const envName of cred.env) {
-          envEntries.push([envName, placeholder]);
-        }
-      }
-      if (cred.files) {
-        for (const file of cred.files) {
-          guestFiles.push({
-            path: file.path,
-            content: file.content.replaceAll("{{placeholder}}", () => placeholder),
-            mode: file.mode ?? DEFAULT_FILE_MODE,
-            grantId: grant.grant_id,
-            credentialId: cred.id,
-          });
-        }
-      }
-    }
-  }
-
-  const guestEnv = Object.fromEntries(
-    envEntries.sort((a, b) => asciiCompare(a[0], b[0])),
-  );
-  guestFiles.sort((a, b) => asciiCompare(a.path, b.path));
-
-  return { guestEnv, guestFiles, summaries, nextExpiryMs };
-}
-
 export function compileForwardLayers(
   grants: readonly ScbGrant[],
   options: ForwardLowerOptions,
-  nowMs: number,
 ):
   | {
       ok: true;
       layers: HostRuleLayers;
       activeHosts: Set<string>;
       forwardedHosts: string[];
-      degradations: LoweredDegradation[];
+      degradations: ForwardNotice[];
       forwardURL: string;
     }
   | ForwardLowerFailure {
@@ -240,7 +164,7 @@ export function compileForwardLayers(
       if (!advertisedCaps.has(cap)) {
         missingCaps.add(cap);
         unsupportedReasons.push(
-          `grant "${grant.grant_id}" requires capability "${cap}", which is not advertised by the configured Tier 2 proxy`,
+          `grant "${grant.grant_id}" requires capability "${cap}", which is not advertised by the configured SCB proxy`,
         );
       }
     }
@@ -254,16 +178,9 @@ export function compileForwardLayers(
   }
 
   const activeHosts = new Set<string>();
-  const grantIdsByHost = new Map<string, Set<string>>();
   for (const grant of grants) {
     for (const ep of grant.profile.endpoints) {
       activeHosts.add(ep.host);
-      let ids = grantIdsByHost.get(ep.host);
-      if (!ids) {
-        ids = new Set<string>();
-        grantIdsByHost.set(ep.host, ids);
-      }
-      ids.add(grant.grant_id);
     }
   }
 
@@ -287,16 +204,15 @@ export function compileForwardLayers(
   }
 
   // Outer basePolicy path-scoped response rules execute on Vercel's raw-path
-  // matcher before forwarding, whereas the Tier 2 proxy canonicalizes paths
+  // matcher before forwarding, whereas the SCB proxy canonicalizes paths
   // afterward without knowledge of basePolicy path denials. Fail closed until
-  // those path restrictions are represented in SCB endpoint rules or enforced
-  // against the canonical path in the proxy.
+  // those path restrictions are represented in SCB endpoint rules.
   if (hasOuterPathScopedResponseRules(activeHosts, options.basePolicy)) {
     return fail(
       "scb_grant_conflict",
       [],
       [
-        "outer basePolicy contains path-scoped response rules overlapping Tier 2 forwarded host(s); raw-path outer denials can be bypassed via non-canonical paths that the Tier 2 proxy later canonicalizes — express path denials in SCB endpoint rules instead",
+        "outer basePolicy contains path-scoped response rules overlapping forwarded host(s); raw-path outer denials can be bypassed via non-canonical paths that the SCB proxy later canonicalizes — express path denials in SCB endpoint rules instead",
       ],
     );
   }
@@ -307,7 +223,7 @@ export function compileForwardLayers(
     layers.addForwardRule(host, urlCheck.normalizedUrl);
   }
 
-  const degradations: LoweredDegradation[] = [];
+  const degradations: ForwardNotice[] = [];
   const allGrantIds = grants.map((g) => g.grant_id).sort(asciiCompare);
   if (forwardedHosts.length > 0) {
     degradations.push({
@@ -331,9 +247,6 @@ export function compileForwardLayers(
     });
   }
 
-  // Silence unused nowMs lint if any future expiry check is added here.
-  void nowMs;
-
   return {
     ok: true,
     layers,
@@ -345,7 +258,7 @@ export function compileForwardLayers(
 }
 
 /**
- * Pure, secret-free Tier 2 compiler for Vercel Sandbox (`forwardURL`, RFC 0002).
+ * Pure, secret-free `forwardURL` compiler for Vercel Sandbox (RFC 0002).
  *
  * Emits `{ allow: { [host]: [{ forwardURL }] } }` with zero raw secret bytes in
  * `networkPolicy`, renders placeholder-only `guestEnv` and `guestFiles`, and
@@ -391,7 +304,7 @@ export function lowerScbGrantsToForwardPolicy(
   const sortedGrants = [...batch.grants].sort((a, b) =>
     asciiCompare(a.grant_id, b.grant_id),
   );
-  const compiled = compileForwardLayers(sortedGrants, options, nowMs);
+  const compiled = compileForwardLayers(sortedGrants, options);
   if (!compiled.ok) {
     return compiled;
   }
@@ -400,8 +313,8 @@ export function lowerScbGrantsToForwardPolicy(
     compiled.layers,
     options.basePolicy,
   );
-  const { guestEnv, guestFiles, summaries, nextExpiryMs } =
-    buildGuestArtifactsFromGrants(sortedGrants, nowMs);
+  const { guestEnv, guestFiles, grants, nextExpiryMs } =
+    renderScbGuestArtifacts(sortedGrants, nowMs);
 
   return {
     ok: true,
@@ -411,7 +324,7 @@ export function lowerScbGrantsToForwardPolicy(
     guestFiles,
     nextExpiryMs,
     degradations: compiled.degradations,
-    grants: summaries,
+    grants,
     forwardedHosts: compiled.forwardedHosts,
   };
 }

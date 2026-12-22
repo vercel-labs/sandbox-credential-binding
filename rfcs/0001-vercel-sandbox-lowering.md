@@ -1,10 +1,31 @@
 # RFC 0001: Lowering SCB v0.1 Grants to Vercel Sandbox `NetworkPolicy`
 
-- **Status:** Stage 2 (Draft Design)
-- **Date:** 2026-12-09
+- **Status:** Withdrawn (Superseded by RFC 0002)
+- **Superseded By:** [RFC 0002: Session-Scoped `forwardURL` Proxy for Vercel Sandbox](./0002-vercel-sandbox-forward-proxy.md)
+- **Date:** 2026-12-09 (Withdrawn 2026-12-21)
 - **Spec Version:** SCB `0.1-draft`
 - **Target API:** `@vercel/sandbox@5.1.0` `NetworkPolicy`
-- **Reference Package:** [`packages/vercel-sandbox-adapter/`](../packages/vercel-sandbox-adapter/)
+
+---
+
+## Withdrawal Notice
+
+Static `NetworkPolicy` lowering (Tier 1) has been **withdrawn** and removed from `@scb/vercel-sandbox-adapter`, superseded by [RFC 0002](./0002-vercel-sandbox-forward-proxy.md) (`forwardURL` + session-scoped OIDC proxy).
+
+### Why Tier 1 static lowering was retired
+
+Live qualification against `@vercel/sandbox@5.1.0` (preserved in Section 8 below) demonstrated that compiling SCB grants into static `NetworkPolicy` header transforms cannot achieve full SCB v0.1 conformance:
+
+- **No dynamic revocation or rotation on keep-alive sockets (`SCB-08`, `SCB-09`, `SCB-10`).** `NetworkPolicy` snapshots rules per TLS connection (HTTP/1.1 keep-alive and HTTP/2), so `sandbox.update({ networkPolicy })` cannot cut off or rotate credentials on already-open connections.
+- **`Sandbox.fork()` and pause/resume copy embedded secrets (`SCB-7.4`).** Because static `transform.headers` rules embed raw secret bytes inside `NetworkPolicy`, secrets persist with durable sandbox config and transfer across `Sandbox.fork()`.
+- **Bypassable `match.path` denials (`SCB-16`).** `NetworkPolicy` `match.path` does not canonicalize `//`, `%2e%2e`, `%2f`, or `\`, allowing path-based `deny` rules to be bypassed while still injecting credentials.
+- **No `deny` rules or placeholder-mode safety without degradations.** Basic auth (`SCB-02`, `SCB-18`), query/path placements (`SCB-19`), explicit `deny` rules, multi-slot placeholder hosts, and confused-deputy `403 scb_placeholder_misbound` rejections (`SCB-04`, `SCB-05`) all failed closed or required passive `degradations[]`.
+
+Collapsing to two full-conformance substrates—**Dev = `guest-sandbox` (`native` embedded MITM)** and **Prod = Vercel Sandbox (`forwarded` `forwardURL` + `/api/scb-proxy`, RFC 0002)**—behind the shared `ScbSessionBinder` interface eliminates the dev → prod security cliff and removes ~1,940 lines of Tier 1 lowering, hybrid routing, and degradation machinery.
+
+### Preserved historical evidence
+
+The original draft design remains below for reference. In particular, **Section 8 (Live Qualification Proof against `@vercel/sandbox@5.1.0`)** and **Section 10.2 (Upstream Firewall Feature Asks)** are explicitly preserved as the empirical evidence that motivated RFC 0002 and future native `scb.core` platform support.
 
 ---
 

@@ -68,6 +68,15 @@ await binder.refreshGrant({ sessionId }, rotatedGrant);
 await binder.revokeGrant({ sessionId }, revokedGrantId);
 ```
 
+### Sharing an environment variable name across concurrent grants
+
+A sandbox session has one default process environment, so SCB intentionally rejects two active grants in the same session that declare the same `cred.env` variable name with `scb_grant_conflict` (spec §5.3). That prevents silent last-write-wins shadowing across tools and keeps placeholder ownership deterministic.
+
+When two concurrent grants in one session target tools that expect the same environment variable name (for example, two differently scoped `GITHUB_TOKEN` grants), use one of two patterns:
+
+- **Per-command env override (recommended when invoking subprocesses):** omit `env` on the secondary grant (or on both grants) and pass the grant's minted placeholder explicitly to each process—for example, `sandbox.runCommand({ cmd, env: { GITHUB_TOKEN: placeholder } })`.
+- **Distinct session env names:** declare distinct variable names (such as `GITHUB_READ_TOKEN` and `GITHUB_TRIAGE_TOKEN`) and bind the appropriate one when launching each tool.
+
 ## Runtime topologies
 
 <RuntimeTopologiesDiagram />
@@ -111,7 +120,7 @@ Enforce at the container or network layer that direct outbound port 80/443 egres
 In production on [Vercel Sandbox](https://vercel.com/docs/sandbox/concepts/firewall) (`@vercel/sandbox@5.1.0`), [`@scb/vercel-sandbox-adapter`](https://github.com/vercel-labs/sandbox-credential-binding/tree/main/packages/vercel-sandbox-adapter) implements [RFC 0002](/docs/rfcs/0002-vercel-sandbox-forward-proxy):
 
 1. **Secret-free `NetworkPolicy`:** `createForwardedScbBinder` / `lowerScbGrantsToForwardPolicy` emits `{ allow: { [host]: [{ forwardURL }] } }` with zero secret bytes and placeholder-only `guestEnv` / `guestFiles`. Bound hosts cannot reach the proxy directly from guest code, and `Vercel-Sandbox-Oidc-Token` + `Vercel-Forwarded-*` headers are stamped by the sandbox firewall outside the VM.
-2. **Session-scoped `/api/scb-proxy`:** Mount `createVercelSandboxNodeHandler` (primary full-conformance Node `IncomingMessage`/`ServerResponse` handler preserving raw `Vercel-Forwarded-Path`, raw `req.rawHeaders`, and DNS-pinned SSRF protection) or `createVercelSandboxFetchHandler` (opt-in Web Fetch handler for Next.js App Router / Vercel Functions) from `@scb/vercel-sandbox-adapter/proxy`.
+2. **Session-scoped `/api/scb-proxy`:** Mount `createVercelSandboxNodeHandler` (primary full-conformance Node `IncomingMessage`/`ServerResponse` handler preserving raw `Vercel-Forwarded-Path`, raw `req.rawHeaders`, and DNS-pinned SSRF protection) or `createVercelSandboxFetchHandler` (opt-in Web Fetch handler for Next.js App Router / Vercel Functions) from `@scb/vercel-sandbox-adapter/proxy`. Note that Vercel Functions enforce a **4.5 MB default request-body limit** at ingress (expandable up to **20 MiB** on eligible Pro/Enterprise Node.js Functions with Fluid Compute, Performance memory, and `VERCEL_SUPPORT_LARGE_REQUEST_BODY=1`); workloads exceeding the applicable limit (such as large `git-receive-pack` pushes or Git LFS uploads) should host `createVercelSandboxNodeHandler` on a target without that cap (see [RFC 0002 §4.6](/docs/rfcs/0002-vercel-sandbox-forward-proxy#46-raw-wire-extraction--streaming-upstream-forwarding)).
 3. **Ephemeral session keying & encrypted store:** Bind active grants strictly by `(teamId, projectId, sessionId)` where `sessionId = sandbox.currentSession().sessionId` (`claims.sandbox_id`). On serverless deployments, wrap grant state with `sealSessionState` / `openSessionState` (AES-256-GCM bound to the session key via AAD) in KV/Redis so resumed or forked sandboxes automatically fail closed with `403 scb_session_unauthorized` until re-authorized.
 
 (For ordinary private npm registry installs inside Vercel Sandboxes, `@vercel/sandbox@5.1.0` also provides built-in `credentials: { npm: true }`.)
@@ -129,3 +138,11 @@ SCB handles credential substitution and HTTP scoping on outbound requests from a
 | **Sandbox Credential Binding (SCB)**   | Authorize and substitute credentials on direct HTTPS requests made by code inside the sandbox, with hard host/slot/method/path/TTL bounds.             | Inference gateways, read-only repo/API queries, package registries, scoped third-party SaaS APIs.                       |
 
 Separating these three layers lets a platform preserve human approval workflows for mutating actions (like opening PRs or pushing branches) while using SCB for direct HTTP API calls the sandboxed agent makes autonomously.
+
+### What stays in the broker, not SCB
+
+Several common authorization requirements sit intentionally above SCB's HTTP-boundary contract and belong in the control-plane broker rather than in grant rules:
+
+- **Body-level and GraphQL mutation discrimination (`POST /graphql`):** SCB scopes requests by host, HTTP method, and canonicalized path (`match.methods`, `match.paths`) and streams request bodies untouched ([`SCB-11`](/docs/conformance#SCB-11)). It does not parse GraphQL documents, JSON-RPC envelopes, or request payloads to separate queries from mutations. If an API multiplexes reads and writes behind a single `POST` endpoint, gate mutations in an out-of-sandbox broker (or route read-only traffic to a separate read-only endpoint).
+- **Temporary hold / suspend vs. permanent `revokeGrant` tombstones:** Calling `revokeGrant(session, grantId)` records a permanent session tombstone (spec §7.2) so automated refreshers and retries cannot revive a revoked `grant_id` or reuse its placeholder within that session. To temporarily pause an action while waiting for human approval—with the option to resume—hold the request in the broker rather than revoking the grant, or issue a new `grant_id` and placeholder when re-authorizing.
+- **Single-use or count-bounded grants (`max_uses: 1`):** SCB v0.1 grants are bounded by TTL (`expires_at`), not by request count, so an active placeholder remains valid across repeated HTTP calls until expiry or revocation. Actions that require strict one-shot authorization (such as a single production deploy, release publish, or destructive write) should execute through a brokered approval request rather than a reusable sandbox grant.

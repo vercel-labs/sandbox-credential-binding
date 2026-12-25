@@ -12,6 +12,7 @@ import { describe, it } from "node:test";
 
 import type { ScbGrant } from "@scb/core";
 import {
+  type AuthorizeMatchedRequestContext,
   type UpstreamNodeRequest,
   UpstreamSsrfBlockedError,
   type UpstreamNodeTransport,
@@ -1344,3 +1345,464 @@ describe("createVercelSandboxFetchHandler (opt-in Web Fetch adapter)", () => {
     assert.deepEqual(await upErrRes.json(), { error: "scb_upstream_failed" });
   });
 });
+
+describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)", () => {
+  it("enforces path, metadata, and opt-in body caveats over HTTP/1.1 keep-alive without leaking secrets", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+
+    const REAL_SECRET = "super_secret_live_token_never_in_hook";
+    // Grant with NO static endpoint rules + custom x-* extension metadata to verify
+    // strict canonicalization and secret-free metadata exposure in the hook.
+    const rulelessGrant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-caveat",
+      mode: "placeholder",
+      expires_at: EXPIRES_AT,
+      "x-policy-tier": "restricted",
+      profile: {
+        spec_version: "0.1",
+        id: "generic-api-profile",
+        credentials: [
+          {
+            id: "token",
+            env: ["API_TOKEN"],
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_caveatHookTestPlaceholder01",
+          secret: { kind: "inline", value: REAL_SECRET },
+        },
+      },
+    };
+    assert.equal(store.putSessionGrants(sessionKey, [rulelessGrant]).ok, true);
+
+    const seenContexts: Array<{
+      method: string;
+      host: string;
+      canonicalPath: string;
+      rawQuery: string | null;
+      matchedGrantIds: readonly string[];
+      policyTier: unknown;
+      serializedContext: string;
+    }> = [];
+
+    const seenUpstream: Array<{
+      method: string;
+      path: string;
+      auth: string | undefined;
+      body: string;
+    }> = [];
+
+    const upstreamTransport: UpstreamNodeTransport = async (req) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req.body) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      const auth = req.headers.find(([k]) => k.toLowerCase() === "authorization")?.[1];
+      seenUpstream.push({
+        method: req.method,
+        path: req.path,
+        auth,
+        body: bodyStr,
+      });
+      const payload = JSON.stringify({
+        ok: true,
+        path: req.path,
+        body: bodyStr,
+      });
+      return {
+        status: 200,
+        headers: [
+          ["content-type", "application/json"],
+          ["content-length", String(Buffer.byteLength(payload))],
+        ],
+        body: Readable.from([payload]),
+      };
+    };
+
+    const handler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamTransport,
+      authorizeMatchedRequest: async (ctx: AuthorizeMatchedRequestContext) => {
+        const snapshot = JSON.stringify({
+          method: ctx.method,
+          host: ctx.host,
+          port: ctx.port,
+          canonicalPath: ctx.canonicalPath,
+          rawPath: ctx.rawPath,
+          rawQuery: ctx.rawQuery,
+          headers: ctx.headers,
+          session: ctx.session,
+          matchedGrantIds: ctx.matchedGrantIds,
+          matchedGrants: ctx.matchedGrants,
+        });
+        seenContexts.push({
+          method: ctx.method,
+          host: ctx.host,
+          canonicalPath: ctx.canonicalPath,
+          rawQuery: ctx.rawQuery,
+          matchedGrantIds: ctx.matchedGrantIds,
+          policyTier: ctx.matchedGrants[0]?.extensions["x-policy-tier"],
+          serializedContext: snapshot,
+        });
+
+        if (ctx.canonicalPath === "/v1/throw") {
+          throw new Error("simulated policy hook exception");
+        }
+
+        if (
+          ctx.method === "PUT" &&
+          /^\/v1\/items\/[^/]+\/finalize$/.test(ctx.canonicalPath)
+        ) {
+          return {
+            allow: false,
+            status: 403,
+            code: "policy_action_denied",
+            message: "finalize action is blocked by L7 caveat",
+          };
+        }
+
+        if (
+          ctx.method === "POST" &&
+          /^\/v1\/items\/[^/]+\/decisions$/.test(ctx.canonicalPath)
+        ) {
+          const rawBody = await ctx.readBody(128);
+          if (rawBody === null) {
+            return {
+              allow: false,
+              status: 413,
+              code: "policy_body_too_large",
+              message: "decision body exceeds 128 bytes",
+            };
+          }
+          const parsed = JSON.parse(new TextDecoder().decode(rawBody)) as {
+            decision?: string;
+          };
+          if (parsed.decision === "APPROVE") {
+            return {
+              allow: false,
+              status: 403,
+              code: "policy_decision_denied",
+              message: "APPROVE decision is blocked",
+            };
+          }
+          return { allow: true };
+        }
+
+        if (ctx.canonicalPath === "/v1/oversize-buggy-allow") {
+          // Deliberately returns allow: true after readBody returns null;
+          // proxy must still fail closed with 413 because stream was consumed.
+          await ctx.readBody(16);
+          return { allow: true };
+        }
+
+        return { allow: true };
+      },
+    });
+
+    const server = createServer((req, res) => {
+      void handler(req, res);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const port = getServerPort(server);
+    const validJwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    const sock = net.createConnection({ host: "127.0.0.1", port });
+    await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+
+    try {
+      // 1. Path traversal attempt cannot bypass the hook: canonicalPath is /v1/items/42/finalize.
+      const rFinalize = await sendRawHttp1Request(
+        sock,
+        [
+          "PUT /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items/other/%2e%2e/42/./finalize?dry=0",
+          "Authorization: Bearer scb_ph_v1_caveatHookTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rFinalize.status, 403);
+      assert.deepEqual(JSON.parse(rFinalize.body), {
+        error: "policy_action_denied",
+        message: "finalize action is blocked by L7 caveat",
+      });
+      assert.equal(seenUpstream.length, 0);
+      assert.equal(seenContexts[0]?.canonicalPath, "/v1/items/42/finalize");
+      assert.equal(seenContexts[0]?.rawQuery, "dry=0");
+      assert.equal(seenContexts[0]?.policyTier, "restricted");
+      assert.equal(seenContexts[0]?.serializedContext.includes(REAL_SECRET), false);
+
+      // 2. Malformed path (%2f) fails closed with 400 scb_malformed_path even without static grant rules.
+      const rMalformed = await sendRawHttp1Request(
+        sock,
+        [
+          "PUT /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items/42%2ffinalize",
+          "Authorization: Bearer scb_ph_v1_caveatHookTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rMalformed.status, 400);
+      assert.deepEqual(JSON.parse(rMalformed.body), { error: "scb_malformed_path" });
+      assert.equal(seenUpstream.length, 0);
+
+      // 3. Opt-in body inspection denies APPROVE without forwarding upstream.
+      const denyBody = JSON.stringify({ decision: "APPROVE", note: "lgtm" });
+      const rApprove = await sendRawHttp1Request(
+        sock,
+        [
+          "POST /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items/42/decisions",
+          "Authorization: Bearer scb_ph_v1_caveatHookTestPlaceholder01",
+          "Content-Type: application/json",
+          `Content-Length: ${Buffer.byteLength(denyBody)}`,
+          "",
+          denyBody,
+        ].join("\r\n"),
+      );
+      assert.equal(rApprove.status, 403);
+      assert.deepEqual(JSON.parse(rApprove.body), {
+        error: "policy_decision_denied",
+        message: "APPROVE decision is blocked",
+      });
+      assert.equal(seenUpstream.length, 0);
+
+      // 4. Opt-in body inspection allows COMMENT and replays the exact buffered body + substituted secret!
+      const allowBody = JSON.stringify({ decision: "COMMENT", note: "looks good" });
+      const rComment = await sendRawHttp1Request(
+        sock,
+        [
+          "POST /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/items//42/./decisions",
+          "Authorization: Bearer scb_ph_v1_caveatHookTestPlaceholder01",
+          "Content-Type: application/json",
+          `Content-Length: ${Buffer.byteLength(allowBody)}`,
+          "",
+          allowBody,
+        ].join("\r\n"),
+      );
+      assert.equal(rComment.status, 200);
+      assert.equal(seenUpstream.length, 1);
+      assert.equal(seenUpstream[0]?.path, "/v1/items/42/decisions");
+      assert.equal(seenUpstream[0]?.auth, `Bearer ${REAL_SECRET}`);
+      assert.equal(seenUpstream[0]?.body, allowBody);
+
+      // 5. Unauthenticated passthrough (no matched grant) does NOT invoke authorizeMatchedRequest.
+      const countBeforePassthrough = seenContexts.length;
+      const rPassthrough = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/public/status",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rPassthrough.status, 200);
+      assert.equal(seenContexts.length, countBeforePassthrough);
+
+      // 6. Hook exception fails closed with 500 scb_policy_error.
+      const rThrow = await sendRawHttp1Request(
+        sock,
+        [
+          "GET /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: keep-alive",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/throw",
+          "Authorization: Bearer scb_ph_v1_caveatHookTestPlaceholder01",
+          "",
+          "",
+        ].join("\r\n"),
+      );
+      assert.equal(rThrow.status, 500);
+      assert.deepEqual(JSON.parse(rThrow.body), { error: "scb_policy_error" });
+
+      // 7. Oversized body fails closed with 413 even if a hook returns allow: true after null.
+      const bigBody = "x".repeat(64);
+      const rOversize = await sendRawHttp1Request(
+        sock,
+        [
+          "POST /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${validJwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/oversize-buggy-allow",
+          "Authorization: Bearer scb_ph_v1_caveatHookTestPlaceholder01",
+          `Content-Length: ${Buffer.byteLength(bigBody)}`,
+          "",
+          bigBody,
+        ].join("\r\n"),
+      );
+      assert.equal(rOversize.status, 413);
+      assert.deepEqual(JSON.parse(rOversize.body), { error: "scb_payload_too_large" });
+
+      // Verify zero hook contexts ever saw the substituted secret bytes.
+      for (const ctx of seenContexts) {
+        assert.equal(ctx.serializedContext.includes(REAL_SECRET), false);
+      }
+    } finally {
+      sock.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("applies authorizeMatchedRequest identically in createVercelSandboxFetchHandler with body replay", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_fetch_hook")]);
+
+    const seenUpstream: Array<{ url: string; auth: string | null; body: string }> = [];
+    const handler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async (input, init) => {
+        const url =
+          typeof input === "string"
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const bodyText =
+          init?.body instanceof Uint8Array
+            ? new TextDecoder().decode(init.body)
+            : typeof init?.body === "string"
+              ? init.body
+              : "";
+        seenUpstream.push({
+          url,
+          auth: new Headers(init?.headers).get("authorization"),
+          body: bodyText,
+        });
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      authorizeMatchedRequest: async (ctx) => {
+        const body = await ctx.readBody(256);
+        if (!body) {
+          return { allow: false, status: 413, code: "policy_body_too_large" };
+        }
+        const parsed = JSON.parse(new TextDecoder().decode(body)) as {
+          action?: string;
+        };
+        if (parsed.action === "blocked") {
+          return {
+            allow: false,
+            status: 403,
+            code: "policy_denied",
+            message: "blocked action",
+          };
+        }
+        return { allow: true };
+      },
+    });
+
+    const jwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    const denyRes = await handler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/actions",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ action: "blocked" }),
+      }),
+    );
+    assert.equal(denyRes.status, 403);
+    assert.deepEqual(await denyRes.json(), {
+      error: "policy_denied",
+      message: "blocked action",
+    });
+    assert.equal(seenUpstream.length, 0);
+
+    const okPayload = JSON.stringify({ action: "permitted" });
+    const okRes = await handler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1//./actions",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "content-type": "application/json",
+        },
+        body: okPayload,
+      }),
+    );
+    assert.equal(okRes.status, 200);
+    assert.equal(seenUpstream.length, 1);
+    assert.equal(seenUpstream[0]?.url, "https://api.example.test/v1/actions");
+    assert.equal(seenUpstream[0]?.auth, "Bearer secret_fetch_hook");
+    assert.equal(seenUpstream[0]?.body, okPayload);
+  });
+});
+

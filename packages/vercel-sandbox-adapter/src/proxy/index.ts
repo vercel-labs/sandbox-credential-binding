@@ -19,10 +19,14 @@ export {
   scrubOutboundHeaders,
 } from "./upstream.ts";
 export type {
+  AuthorizeMatchedRequestContext,
+  AuthorizeMatchedRequestDecision,
+  AuthorizeMatchedRequestHook,
   InMemorySessionGrantStore,
   OidcVerifierOptions,
   OidcVerifyResult,
   SandboxOidcVerifier,
+  ScbMatchedGrantMetadata,
   ScbMutableSessionGrantStore,
   ScbRawHeader,
   ScbSandboxSessionKey,

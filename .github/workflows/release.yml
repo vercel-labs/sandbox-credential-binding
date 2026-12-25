@@ -56,8 +56,8 @@ jobs:
             exit 1
           fi
           pkg_version="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/sandbox-credential-binding/package.json","utf8")).version')"
-          if [ "$EVENT_NAME" = "push" ] && [ "$pkg_version" != "$version" ]; then
-            echo "::error::Tag ${tag} (${version}) does not match packages/sandbox-credential-binding/package.json version (${pkg_version})."
+          if [ "$dry_run" != "true" ] && [ "$pkg_version" != "$version" ]; then
+            echo "::error::Release version ${version} (${tag}) does not match committed packages/sandbox-credential-binding/package.json version (${pkg_version})."
             exit 1
           fi
           {
@@ -110,15 +110,18 @@ jobs:
       - name: Build and verify sandbox-credential-binding tarball
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
         run: |
           set -euo pipefail
-          node -e '
-            const fs = require("node:fs");
-            const p = "packages/sandbox-credential-binding/package.json";
-            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
-            pkg.version = process.env.VERSION;
-            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
-          '
+          if [ "$DRY_RUN" = "true" ]; then
+            node -e '
+              const fs = require("node:fs");
+              const p = "packages/sandbox-credential-binding/package.json";
+              const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+              pkg.version = process.env.VERSION;
+              fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+            '
+          fi
           node packages/sandbox-credential-binding/scripts/build.mjs
           tarball="$(cd packages/sandbox-credential-binding && npm pack --silent)"
           smoke_dir="$(mktemp -d)"

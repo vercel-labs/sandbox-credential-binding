@@ -192,7 +192,8 @@ const DEFAULT_MAX_HOOK_BODY_BYTES = 1_048_576;
 type BufferedBodyState =
   | { kind: "unread" }
   | { kind: "buffered"; data: Uint8Array<ArrayBuffer> }
-  | { kind: "exceeded" };
+  | { kind: "exceeded" }
+  | { kind: "failed" };
 
 function normalizeMaxBodyBytes(maxBytes?: number): number {
   if (
@@ -224,22 +225,50 @@ function createNodeBodyReader(req: IncomingMessage): {
   getState: () => BufferedBodyState;
 } {
   let state: BufferedBodyState = { kind: "unread" };
+  let inFlight: Promise<Uint8Array<ArrayBuffer> | null> | null = null;
+  let activeLimit = 0;
+
+  const applyCallerLimit = (
+    data: Uint8Array<ArrayBuffer> | null,
+    limit: number,
+  ): Uint8Array | null => {
+    if (data === null) return null;
+    return data.byteLength <= limit ? data : null;
+  };
 
   const readBody = (maxBytes?: number): Promise<Uint8Array | null> => {
     const limit = normalizeMaxBodyBytes(maxBytes);
     if (state.kind === "buffered") {
-      return Promise.resolve(state.data.byteLength <= limit ? state.data : null);
+      return Promise.resolve(applyCallerLimit(state.data, limit));
     }
     if (state.kind === "exceeded") {
       return Promise.resolve(null);
+    }
+    if (state.kind === "failed") {
+      return Promise.reject(new Error("request body stream previously failed"));
+    }
+    if (inFlight !== null) {
+      if (limit > activeLimit) {
+        activeLimit = limit;
+      }
+      return inFlight.then((data) => applyCallerLimit(data, limit));
+    }
+    if (req.readableAborted || req.aborted) {
+      state = { kind: "failed" };
+      return Promise.reject(new Error("request aborted before reading body"));
     }
     if (req.readableEnded) {
       const empty = new Uint8Array(new ArrayBuffer(0));
       state = { kind: "buffered", data: empty };
       return Promise.resolve(empty);
     }
+    if (req.destroyed) {
+      state = { kind: "failed" };
+      return Promise.reject(new Error("request destroyed before reading body"));
+    }
 
-    return new Promise<Uint8Array | null>((resolve, reject) => {
+    activeLimit = limit;
+    inFlight = new Promise<Uint8Array<ArrayBuffer> | null>((resolve, reject) => {
       const chunks: Uint8Array[] = [];
       let total = 0;
       let settled = false;
@@ -249,6 +278,7 @@ function createNodeBodyReader(req: IncomingMessage): {
         req.off("end", onEnd);
         req.off("error", onError);
         req.off("aborted", onAborted);
+        req.off("close", onClose);
       };
 
       const onData = (rawChunk: Buffer | string) => {
@@ -257,10 +287,11 @@ function createNodeBodyReader(req: IncomingMessage): {
           ? rawChunk
           : Buffer.from(rawChunk, "utf8");
         total += buf.byteLength;
-        if (total > limit) {
+        if (total > activeLimit) {
           settled = true;
           chunks.length = 0;
           state = { kind: "exceeded" };
+          inFlight = null;
           cleanup();
           // Drain remaining bytes without buffering so the HTTP response can still be written.
           req.resume();
@@ -273,6 +304,7 @@ function createNodeBodyReader(req: IncomingMessage): {
       const onEnd = () => {
         if (settled) return;
         settled = true;
+        inFlight = null;
         cleanup();
         const combined = concatUint8Arrays(chunks, total);
         state = { kind: "buffered", data: combined };
@@ -282,24 +314,38 @@ function createNodeBodyReader(req: IncomingMessage): {
       const onError = (err: Error) => {
         if (settled) return;
         settled = true;
+        inFlight = null;
         cleanup();
-        state = { kind: "exceeded" };
+        state = { kind: "failed" };
         reject(err);
       };
 
       const onAborted = () => {
         if (settled) return;
         settled = true;
+        inFlight = null;
         cleanup();
-        state = { kind: "exceeded" };
+        state = { kind: "failed" };
         reject(new Error("request aborted while reading body"));
+      };
+
+      const onClose = () => {
+        if (settled || req.readableEnded) return;
+        settled = true;
+        inFlight = null;
+        cleanup();
+        state = { kind: "failed" };
+        reject(new Error("request closed before body completed"));
       };
 
       req.on("data", onData);
       req.on("end", onEnd);
       req.on("error", onError);
       req.on("aborted", onAborted);
+      req.on("close", onClose);
     });
+
+    return inFlight.then((data) => applyCallerLimit(data, limit));
   };
 
   return {
@@ -313,47 +359,76 @@ function createFetchBodyReader(req: Request): {
   getState: () => BufferedBodyState;
 } {
   let state: BufferedBodyState = { kind: "unread" };
+  let inFlight: Promise<Uint8Array<ArrayBuffer> | null> | null = null;
+  let activeLimit = 0;
 
-  const readBody = async (maxBytes?: number): Promise<Uint8Array | null> => {
+  const applyCallerLimit = (
+    data: Uint8Array<ArrayBuffer> | null,
+    limit: number,
+  ): Uint8Array | null => {
+    if (data === null) return null;
+    return data.byteLength <= limit ? data : null;
+  };
+
+  const readBody = (maxBytes?: number): Promise<Uint8Array | null> => {
     const limit = normalizeMaxBodyBytes(maxBytes);
     if (state.kind === "buffered") {
-      return state.data.byteLength <= limit ? state.data : null;
+      return Promise.resolve(applyCallerLimit(state.data, limit));
     }
     if (state.kind === "exceeded") {
-      return null;
+      return Promise.resolve(null);
+    }
+    if (state.kind === "failed") {
+      return Promise.reject(new Error("request body stream previously failed"));
+    }
+    if (inFlight !== null) {
+      if (limit > activeLimit) {
+        activeLimit = limit;
+      }
+      return inFlight.then((data) => applyCallerLimit(data, limit));
     }
     if (req.body === null) {
       const empty = new Uint8Array(new ArrayBuffer(0));
       state = { kind: "buffered", data: empty };
-      return empty;
+      return Promise.resolve(empty);
     }
 
-    const reader = req.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) {
-          break;
-        }
-        if (value) {
-          total += value.byteLength;
-          if (total > limit) {
-            state = { kind: "exceeded" };
-            chunks.length = 0;
-            await reader.cancel().catch(() => {});
-            return null;
+    activeLimit = limit;
+    const stream = req.body;
+    inFlight = (async (): Promise<Uint8Array<ArrayBuffer> | null> => {
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
           }
-          chunks.push(value);
+          if (value) {
+            total += value.byteLength;
+            if (total > activeLimit) {
+              state = { kind: "exceeded" };
+              chunks.length = 0;
+              await reader.cancel().catch(() => {});
+              return null;
+            }
+            chunks.push(value);
+          }
         }
+        const combined = concatUint8Arrays(chunks, total);
+        state = { kind: "buffered", data: combined };
+        return combined;
+      } catch (err) {
+        state = { kind: "failed" };
+        throw err;
+      } finally {
+        inFlight = null;
+        reader.releaseLock();
       }
-      const combined = concatUint8Arrays(chunks, total);
-      state = { kind: "buffered", data: combined };
-      return combined;
-    } finally {
-      reader.releaseLock();
-    }
+    })();
+
+    return inFlight.then((data) => applyCallerLimit(data, limit));
   };
 
   return {
@@ -555,8 +630,12 @@ async function evaluateForwardedRequest(
       };
     }
 
-    if (bodyReader.getState().kind === "exceeded") {
+    const bodyStateAfterHook = bodyReader.getState();
+    if (bodyStateAfterHook.kind === "exceeded") {
       return { ok: false, status: 413, error: "scb_payload_too_large" };
+    }
+    if (bodyStateAfterHook.kind === "failed") {
+      return { ok: false, status: 400, error: "scb_body_read_error" };
     }
   }
 
@@ -632,23 +711,25 @@ export function createVercelSandboxNodeHandler(
       );
     } catch {
       req.resume();
+      const bodyKind = bodyReader.getState().kind;
       sendNodeJsonError(
         res,
         503,
         "scb_store_error",
         undefined,
-        bodyReader.getState().kind === "exceeded",
+        bodyKind === "exceeded" || bodyKind === "failed",
       );
       return;
     }
     if (!evaluated.ok) {
       req.resume();
+      const bodyKind = bodyReader.getState().kind;
       sendNodeJsonError(
         res,
         evaluated.status,
         evaluated.error,
         evaluated.message,
-        bodyReader.getState().kind === "exceeded",
+        bodyKind === "exceeded" || bodyKind === "failed",
       );
       return;
     }

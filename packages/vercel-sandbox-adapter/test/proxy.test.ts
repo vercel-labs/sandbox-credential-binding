@@ -1804,5 +1804,278 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     assert.equal(seenUpstream[0]?.auth, "Bearer secret_fetch_hook");
     assert.equal(seenUpstream[0]?.body, okPayload);
   });
+
+  it("deduplicates concurrent readBody() calls and fails closed on mid-stream errors in Fetch handler", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_fetch_edge")]);
+
+    const seenUpstream: string[] = [];
+    const jwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    // 1. Concurrent readBody() calls must share one stream read without throwing ReadableStream locked.
+    const concurrentBodies: Array<string | null> = [];
+    const concurrentHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async (_input, init) => {
+        seenUpstream.push(
+          init?.body instanceof Uint8Array
+            ? new TextDecoder().decode(init.body)
+            : "",
+        );
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      },
+      authorizeMatchedRequest: async (ctx) => {
+        const [a, b] = await Promise.all([ctx.readBody(4), ctx.readBody(64)]);
+        concurrentBodies.push(
+          a ? new TextDecoder().decode(a) : null,
+          b ? new TextDecoder().decode(b) : null,
+        );
+        return { allow: true };
+      },
+    });
+
+    const concurrentRes = await concurrentHandler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/concurrent",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+        body: "FIRSTSECON",
+      }),
+    );
+    assert.equal(concurrentRes.status, 200);
+    assert.deepEqual(concurrentBodies, [null, "FIRSTSECON"]);
+    assert.deepEqual(seenUpstream, ["FIRSTSECON"]);
+
+    // 2. Mid-stream error caught by hook returning { allow: true } must fail closed without calling upstream.
+    let upstreamCalledOnError = false;
+    const errHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () => {
+        upstreamCalledOnError = true;
+        return new Response("should not happen", { status: 200 });
+      },
+      authorizeMatchedRequest: async (ctx) => {
+        try {
+          await ctx.readBody(1024);
+        } catch {
+          return { allow: true };
+        }
+        return { allow: true };
+      },
+    });
+
+    let pullCount = 0;
+    const brokenBody = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pullCount += 1;
+        if (pullCount === 1) {
+          controller.enqueue(new TextEncoder().encode("partial"));
+        } else {
+          controller.error(new Error("simulated mid-stream failure"));
+        }
+      },
+    });
+    const errRes = await errHandler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/broken",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+        body: brokenBody,
+        // @ts-expect-error Node undici requires duplex for ReadableStream request bodies.
+        duplex: "half",
+      }),
+    );
+    assert.equal(errRes.status, 400);
+    assert.deepEqual(await errRes.json(), { error: "scb_body_read_error" });
+    assert.equal(upstreamCalledOnError, false);
+  });
+
+  it("handles pre-aborted Node requests and overlapping Node readBody() calls without hanging or corrupting replay", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    store.putSessionGrants(sessionKey, [makeBearerGrant("secret_node_edge")]);
+    const jwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    // 1. Overlapping readBody() calls across two TCP chunks replay the full body upstream.
+    let replayedBody = "";
+    const hookBodies: string[] = [];
+    const overlapHandler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamTransport: async (req) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req.body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        replayedBody = Buffer.concat(chunks).toString("utf8");
+        return {
+          status: 200,
+          headers: [["content-type", "application/json"]],
+          body: Readable.from([JSON.stringify({ ok: true })]),
+        };
+      },
+      authorizeMatchedRequest: async (ctx) => {
+        const first = ctx.readBody(1024);
+        await new Promise((r) => setTimeout(r, 30));
+        const second = ctx.readBody(1024);
+        const [a, b] = await Promise.all([first, second]);
+        hookBodies.push(
+          a ? new TextDecoder().decode(a) : "",
+          b ? new TextDecoder().decode(b) : "",
+        );
+        return { allow: true };
+      },
+    });
+
+    const overlapServer = createServer((req, res) => {
+      void overlapHandler(req, res);
+    });
+    await new Promise<void>((resolve) =>
+      overlapServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    try {
+      const port = getServerPort(overlapServer);
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+      try {
+        const headerBlock = [
+          "POST /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${jwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/overlap",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "Content-Length: 10",
+          "",
+          "",
+        ].join("\r\n");
+        sock.write(headerBlock + "FIRST");
+        await new Promise((r) => setTimeout(r, 60));
+        const res = await sendRawHttp1Request(sock, "SECON");
+        assert.equal(res.status, 200);
+        assert.deepEqual(hookBodies, ["FIRSTSECON", "FIRSTSECON"]);
+        assert.equal(replayedBody, "FIRSTSECON");
+      } finally {
+        sock.destroy();
+      }
+    } finally {
+      await new Promise<void>((resolve) => overlapServer.close(() => resolve()));
+    }
+
+    // 2. Client aborts mid-body while grantStore.getSessionState is awaiting -> readBody() rejects instead of hanging.
+    let readBodyRejected = false;
+    let hookDone!: () => void;
+    const hookDonePromise = new Promise<void>((resolve) => {
+      hookDone = resolve;
+    });
+    const slowStore = {
+      async getSessionState(key: typeof sessionKey) {
+        await new Promise((r) => setTimeout(r, 120));
+        return store.getSessionState(key);
+      },
+    };
+    const abortHandler = createVercelSandboxNodeHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: slowStore,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      authorizeMatchedRequest: async (ctx) => {
+        try {
+          await ctx.readBody(1024);
+        } catch {
+          readBodyRejected = true;
+        } finally {
+          hookDone();
+        }
+        return { allow: true };
+      },
+    });
+
+    const abortServer = createServer((req, res) => {
+      void abortHandler(req, res);
+    });
+    await new Promise<void>((resolve) =>
+      abortServer.listen(0, "127.0.0.1", () => resolve()),
+    );
+    try {
+      const port = getServerPort(abortServer);
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      await new Promise<void>((resolve) => sock.once("connect", () => resolve()));
+      sock.write(
+        [
+          "POST /v1/egress HTTP/1.1",
+          `Host: 127.0.0.1:${port}`,
+          "Connection: close",
+          `Vercel-Sandbox-Oidc-Token: ${jwt}`,
+          "Vercel-Forwarded-Host: api.example.test",
+          "Vercel-Forwarded-Scheme: https",
+          "Vercel-Forwarded-Path: /v1/abort",
+          "Authorization: Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+          "Content-Length: 100",
+          "",
+          "partial",
+        ].join("\r\n"),
+      );
+      await new Promise((r) => setTimeout(r, 30));
+      sock.destroy();
+
+      await Promise.race([
+        hookDonePromise,
+        new Promise<never>((_resolve, reject) =>
+          setTimeout(() => reject(new Error("readBody hung after client abort")), 1500),
+        ),
+      ]);
+      assert.equal(readBodyRejected, true);
+    } finally {
+      await new Promise<void>((resolve) => abortServer.close(() => resolve()));
+    }
+  });
 });
 

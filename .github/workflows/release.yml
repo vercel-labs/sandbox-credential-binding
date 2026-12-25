@@ -1,0 +1,180 @@
+name: Release npm package
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: SemVer version to package (without leading v, e.g. 0.1.0)
+        required: true
+        type: string
+      dry_run:
+        description: Build, test, and pack tarball without publishing to npm or GitHub Releases
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Resolve release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Resolve version and mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            tag="${GITHUB_REF_NAME}"
+            version="${tag#v}"
+            dry_run="false"
+          else
+            version="$INPUT_VERSION"
+            tag="v${version}"
+            dry_run="$INPUT_DRY_RUN"
+          fi
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer version: $version"
+            exit 1
+          fi
+          pkg_version="$(node -p 'JSON.parse(require("node:fs").readFileSync("packages/sandbox-credential-binding/package.json","utf8")).version')"
+          if [ "$EVENT_NAME" = "push" ] && [ "$pkg_version" != "$version" ]; then
+            echo "::error::Tag ${tag} (${version}) does not match packages/sandbox-credential-binding/package.json version (${pkg_version})."
+            exit 1
+          fi
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+            echo "dry_run=$dry_run"
+          } >> "$GITHUB_OUTPUT"
+
+  publish-npm:
+    name: Verify and publish sandbox-credential-binding
+    needs: plan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: site/pnpm-lock.yaml
+
+      - name: Install toolchain dependencies
+        working-directory: site
+        run: pnpm install --frozen-lockfile
+
+      - name: Test scb-core and vercel-sandbox-adapter
+        run: |
+          set -euo pipefail
+          ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.test.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/scb-core/tsconfig.build.json
+          (cd packages/scb-core && node --test test/*.test.ts)
+
+          pnpm --dir packages/vercel-sandbox-adapter install --no-lockfile
+          ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.test.json --noEmit
+          ./site/node_modules/.bin/tsc -p packages/vercel-sandbox-adapter/tsconfig.build.json
+          (cd packages/vercel-sandbox-adapter && node --test test/*.test.ts)
+
+      - name: Build and verify sandbox-credential-binding tarball
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("node:fs");
+            const p = "packages/sandbox-credential-binding/package.json";
+            const pkg = JSON.parse(fs.readFileSync(p, "utf8"));
+            pkg.version = process.env.VERSION;
+            fs.writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
+          node packages/sandbox-credential-binding/scripts/build.mjs
+          tarball="$(cd packages/sandbox-credential-binding && npm pack --silent)"
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          (cd "$smoke_dir" && npm init -y >/dev/null && npm install --no-audit --no-fund "$GITHUB_WORKSPACE/packages/sandbox-credential-binding/$tarball" >/dev/null)
+          node --input-type=module -e "
+            import * as root from '${smoke_dir}/node_modules/sandbox-credential-binding/dist/index.js';
+            import * as vs from '${smoke_dir}/node_modules/sandbox-credential-binding/dist/vercel-sandbox/index.js';
+            import * as proxy from '${smoke_dir}/node_modules/sandbox-credential-binding/dist/vercel-sandbox/proxy/index.js';
+            if (typeof root.evaluateScbHttpRequest !== 'function') throw new Error('missing evaluateScbHttpRequest');
+            if (typeof vs.lowerScbGrantsToForwardPolicy !== 'function') throw new Error('missing lowerScbGrantsToForwardPolicy');
+            if (typeof vs.createForwardedScbBinder !== 'function') throw new Error('missing createForwardedScbBinder');
+            if (typeof proxy.createVercelSandboxNodeHandler !== 'function') throw new Error('missing createVercelSandboxNodeHandler');
+            if (typeof proxy.sealSessionState !== 'function') throw new Error('missing sealSessionState');
+            console.log('Verified packed sandbox-credential-binding tarball.');
+          "
+          rm -f "packages/sandbox-credential-binding/$tarball"
+
+      - name: Publish to npm (Trusted Publishing OIDC or NPM_TOKEN)
+        working-directory: packages/sandbox-credential-binding
+        env:
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm --version
+          tag_args=()
+          if [[ "$VERSION" == *-* ]]; then
+            tag_args+=(--tag next)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            npm pack --dry-run
+          else
+            if [ -n "${NPM_TOKEN:-}" ]; then
+              printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > .npmrc
+              trap 'rm -f .npmrc' EXIT
+            fi
+            npm publish --registry https://registry.npmjs.org --access public --provenance "${tag_args[@]}"
+          fi
+
+      - name: Create GitHub Release
+        if: needs.plan.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          release_args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA")
+          if [[ "$VERSION" == *-* ]]; then
+            release_args+=(--prerelease)
+          fi
+          gh release create "$TAG" \
+            --title "sandbox-credential-binding $TAG" \
+            --generate-notes \
+            "${release_args[@]}"

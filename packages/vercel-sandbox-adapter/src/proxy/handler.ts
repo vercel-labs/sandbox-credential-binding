@@ -3,14 +3,18 @@
 // proxying (RFC 0002).
 
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { Readable } from "node:stream";
 import {
   DEFAULT_EVALUATOR_CAPABILITIES,
+  canonicalizeRequestPath,
   evaluateScbHttpRequest,
   type ScbRawHeader,
 } from "@scb/core";
 import { createSandboxOidcVerifier } from "./oidc.ts";
 import type {
+  AuthorizeMatchedRequestDecision,
   SandboxOidcVerifier,
+  ScbMatchedGrantMetadata,
   ScbSandboxSessionKey,
   ScbSessionState,
   VercelSandboxFetchHandler,
@@ -183,6 +187,270 @@ function resolveVerifier(
   );
 }
 
+const DEFAULT_MAX_HOOK_BODY_BYTES = 1_048_576;
+
+type BufferedBodyState =
+  | { kind: "unread" }
+  | { kind: "buffered"; data: Uint8Array<ArrayBuffer> }
+  | { kind: "exceeded" }
+  | { kind: "failed" };
+
+function normalizeMaxBodyBytes(maxBytes?: number): number {
+  if (
+    maxBytes !== undefined &&
+    typeof maxBytes === "number" &&
+    Number.isInteger(maxBytes) &&
+    maxBytes >= 0
+  ) {
+    return maxBytes;
+  }
+  return DEFAULT_MAX_HOOK_BODY_BYTES;
+}
+
+function concatUint8Arrays(
+  chunks: readonly Uint8Array[],
+  totalBytes: number,
+): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(totalBytes));
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+function createNodeBodyReader(req: IncomingMessage): {
+  readBody: (maxBytes?: number) => Promise<Uint8Array | null>;
+  getState: () => BufferedBodyState;
+} {
+  let state: BufferedBodyState = { kind: "unread" };
+  let inFlight: Promise<Uint8Array<ArrayBuffer> | null> | null = null;
+  let activeLimit = 0;
+
+  const applyCallerLimit = (
+    data: Uint8Array<ArrayBuffer> | null,
+    limit: number,
+  ): Uint8Array | null => {
+    if (data === null) return null;
+    if (data.byteLength > limit) {
+      // Any readBody(maxBytes) call that rejects an oversized body fails closed
+      // with 413 regardless of call order.
+      state = { kind: "exceeded" };
+      return null;
+    }
+    return data;
+  };
+
+  const readBody = (maxBytes?: number): Promise<Uint8Array | null> => {
+    const limit = normalizeMaxBodyBytes(maxBytes);
+    if (state.kind === "buffered") {
+      return Promise.resolve(applyCallerLimit(state.data, limit));
+    }
+    if (state.kind === "exceeded") {
+      return Promise.resolve(null);
+    }
+    if (state.kind === "failed") {
+      return Promise.reject(new Error("request body stream previously failed"));
+    }
+    if (inFlight !== null) {
+      if (limit > activeLimit) {
+        activeLimit = limit;
+      }
+      return inFlight.then((data) => applyCallerLimit(data, limit));
+    }
+    if (req.readableAborted || req.aborted) {
+      state = { kind: "failed" };
+      return Promise.reject(new Error("request aborted before reading body"));
+    }
+    if (req.readableEnded) {
+      const empty = new Uint8Array(new ArrayBuffer(0));
+      state = { kind: "buffered", data: empty };
+      return Promise.resolve(empty);
+    }
+    if (req.destroyed) {
+      state = { kind: "failed" };
+      return Promise.reject(new Error("request destroyed before reading body"));
+    }
+
+    activeLimit = limit;
+    inFlight = new Promise<Uint8Array<ArrayBuffer> | null>((resolve, reject) => {
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      let settled = false;
+
+      const cleanup = () => {
+        req.off("data", onData);
+        req.off("end", onEnd);
+        req.off("error", onError);
+        req.off("aborted", onAborted);
+        req.off("close", onClose);
+      };
+
+      const onData = (rawChunk: Buffer | string) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(rawChunk)
+          ? rawChunk
+          : Buffer.from(rawChunk, "utf8");
+        total += buf.byteLength;
+        if (total > activeLimit) {
+          settled = true;
+          chunks.length = 0;
+          state = { kind: "exceeded" };
+          inFlight = null;
+          cleanup();
+          // Drain remaining bytes without buffering so the HTTP response can still be written.
+          req.resume();
+          resolve(null);
+          return;
+        }
+        chunks.push(buf);
+      };
+
+      const onEnd = () => {
+        if (settled) return;
+        settled = true;
+        inFlight = null;
+        cleanup();
+        const combined = concatUint8Arrays(chunks, total);
+        state = { kind: "buffered", data: combined };
+        resolve(combined);
+      };
+
+      const onError = (err: Error) => {
+        if (settled) return;
+        settled = true;
+        inFlight = null;
+        cleanup();
+        state = { kind: "failed" };
+        reject(err);
+      };
+
+      const onAborted = () => {
+        if (settled) return;
+        settled = true;
+        inFlight = null;
+        cleanup();
+        state = { kind: "failed" };
+        reject(new Error("request aborted while reading body"));
+      };
+
+      const onClose = () => {
+        if (settled || req.readableEnded) return;
+        settled = true;
+        inFlight = null;
+        cleanup();
+        state = { kind: "failed" };
+        reject(new Error("request closed before body completed"));
+      };
+
+      req.on("data", onData);
+      req.on("end", onEnd);
+      req.on("error", onError);
+      req.on("aborted", onAborted);
+      req.on("close", onClose);
+    });
+
+    return inFlight.then((data) => applyCallerLimit(data, limit));
+  };
+
+  return {
+    readBody,
+    getState: () => state,
+  };
+}
+
+function createFetchBodyReader(req: Request): {
+  readBody: (maxBytes?: number) => Promise<Uint8Array | null>;
+  getState: () => BufferedBodyState;
+} {
+  let state: BufferedBodyState = { kind: "unread" };
+  let inFlight: Promise<Uint8Array<ArrayBuffer> | null> | null = null;
+  let activeLimit = 0;
+
+  const applyCallerLimit = (
+    data: Uint8Array<ArrayBuffer> | null,
+    limit: number,
+  ): Uint8Array | null => {
+    if (data === null) return null;
+    if (data.byteLength > limit) {
+      // Any readBody(maxBytes) call that rejects an oversized body fails closed
+      // with 413 regardless of call order.
+      state = { kind: "exceeded" };
+      return null;
+    }
+    return data;
+  };
+
+  const readBody = (maxBytes?: number): Promise<Uint8Array | null> => {
+    const limit = normalizeMaxBodyBytes(maxBytes);
+    if (state.kind === "buffered") {
+      return Promise.resolve(applyCallerLimit(state.data, limit));
+    }
+    if (state.kind === "exceeded") {
+      return Promise.resolve(null);
+    }
+    if (state.kind === "failed") {
+      return Promise.reject(new Error("request body stream previously failed"));
+    }
+    if (inFlight !== null) {
+      if (limit > activeLimit) {
+        activeLimit = limit;
+      }
+      return inFlight.then((data) => applyCallerLimit(data, limit));
+    }
+    if (req.body === null) {
+      const empty = new Uint8Array(new ArrayBuffer(0));
+      state = { kind: "buffered", data: empty };
+      return Promise.resolve(empty);
+    }
+
+    activeLimit = limit;
+    const stream = req.body;
+    inFlight = (async (): Promise<Uint8Array<ArrayBuffer> | null> => {
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            break;
+          }
+          if (value) {
+            total += value.byteLength;
+            if (total > activeLimit) {
+              state = { kind: "exceeded" };
+              chunks.length = 0;
+              // Do not await reader.cancel(): on a cloned Request (WHATWG tee),
+              // cancel() stalls until the unread sibling branch is also canceled.
+              void reader.cancel().catch(() => {});
+              return null;
+            }
+            chunks.push(value);
+          }
+        }
+        const combined = concatUint8Arrays(chunks, total);
+        state = { kind: "buffered", data: combined };
+        return combined;
+      } catch (err) {
+        state = { kind: "failed" };
+        throw err;
+      } finally {
+        inFlight = null;
+        reader.releaseLock();
+      }
+    })();
+
+    return inFlight.then((data) => applyCallerLimit(data, limit));
+  };
+
+  return {
+    readBody,
+    getState: () => state,
+  };
+}
+
 type CoreEvaluationStepResult =
   | {
       readonly ok: true;
@@ -193,8 +461,9 @@ type CoreEvaluationStepResult =
     }
   | {
       readonly ok: false;
-      readonly status: 400 | 401 | 403;
+      readonly status: number;
       readonly error: string;
+      readonly message?: string;
     };
 
 async function evaluateForwardedRequest(
@@ -202,6 +471,10 @@ async function evaluateForwardedRequest(
   rawHeaders: readonly ScbRawHeader[],
   verifier: SandboxOidcVerifier,
   options: VercelSandboxProxyCommonOptions,
+  bodyReader: {
+    readBody: (maxBytes?: number) => Promise<Uint8Array | null>;
+    getState: () => BufferedBodyState;
+  },
 ): Promise<CoreEvaluationStepResult> {
   const envelope = extractWireEnvelope(rawHeaders);
   if (!envelope.ok) {
@@ -260,11 +533,131 @@ async function evaluateForwardedRequest(
     return { ok: false, status: decision.status, error: decision.error };
   }
 
+  let outPath = decision.path;
+
+  if (options.authorizeMatchedRequest && decision.matchedGrantIds.length > 0) {
+    const rawQIdx = envelope.rawPath.indexOf("?");
+    const rawPathOnly =
+      rawQIdx === -1 ? envelope.rawPath : envelope.rawPath.slice(0, rawQIdx);
+    const rawQuery = rawQIdx === -1 ? null : envelope.rawPath.slice(rawQIdx + 1);
+
+    const canonical = canonicalizeRequestPath(rawPathOnly);
+    if (!canonical.ok) {
+      return { ok: false, status: 400, error: "scb_malformed_path" };
+    }
+
+    const decQIdx = decision.path.indexOf("?");
+    const outQuery = decQIdx === -1 ? null : decision.path.slice(decQIdx + 1);
+    outPath =
+      outQuery === null
+        ? canonical.canonicalPath
+        : `${canonical.canonicalPath}?${outQuery}`;
+
+    const grantById = new Map(
+      effectiveState.grants.map((grant) => [grant.grant_id, grant] as const),
+    );
+    const matchedGrants: ScbMatchedGrantMetadata[] = [];
+    for (const grantId of decision.matchedGrantIds) {
+      const grant = grantById.get(grantId);
+      if (!grant) {
+        continue;
+      }
+      const extensions: Record<`x-${string}`, unknown> = {};
+      for (const [k, v] of Object.entries(grant)) {
+        if (k.startsWith("x-")) {
+          extensions[k as `x-${string}`] = v;
+        }
+      }
+      matchedGrants.push({
+        grantId: grant.grant_id,
+        profileId: grant.profile.id,
+        mode: grant.mode ?? "placeholder",
+        expiresAt: grant.expires_at,
+        profile: grant.profile,
+        extensions,
+      });
+    }
+
+    let hookDecision: AuthorizeMatchedRequestDecision;
+    try {
+      hookDecision = await options.authorizeMatchedRequest({
+        method,
+        host: decision.host,
+        port: decision.port,
+        canonicalPath: canonical.canonicalPath,
+        rawPath: envelope.rawPath,
+        rawQuery,
+        headers: envelope.guestHeaders,
+        session: sessionKey,
+        claims: verified.claims,
+        matchedGrantIds: decision.matchedGrantIds,
+        matchedGrants,
+        readBody: bodyReader.readBody,
+      });
+    } catch {
+      return { ok: false, status: 500, error: "scb_policy_error" };
+    }
+
+    if (
+      !hookDecision ||
+      typeof hookDecision !== "object" ||
+      hookDecision.allow !== true
+    ) {
+      const rawStatus =
+        hookDecision &&
+        typeof hookDecision === "object" &&
+        hookDecision.allow === false
+          ? hookDecision.status
+          : undefined;
+      const status =
+        typeof rawStatus === "number" &&
+        Number.isInteger(rawStatus) &&
+        rawStatus >= 400 &&
+        rawStatus <= 599
+          ? rawStatus
+          : 403;
+      const rawCode =
+        hookDecision &&
+        typeof hookDecision === "object" &&
+        hookDecision.allow === false
+          ? hookDecision.code
+          : undefined;
+      const error =
+        typeof rawCode === "string" && rawCode.trim().length > 0
+          ? rawCode.trim()
+          : "scb_endpoint_denied";
+      const rawMessage =
+        hookDecision &&
+        typeof hookDecision === "object" &&
+        hookDecision.allow === false
+          ? hookDecision.message
+          : undefined;
+      const message =
+        typeof rawMessage === "string" && rawMessage.length > 0
+          ? rawMessage
+          : undefined;
+      return {
+        ok: false,
+        status,
+        error,
+        ...(message !== undefined ? { message } : {}),
+      };
+    }
+
+    const bodyStateAfterHook = bodyReader.getState();
+    if (bodyStateAfterHook.kind === "exceeded") {
+      return { ok: false, status: 413, error: "scb_payload_too_large" };
+    }
+    if (bodyStateAfterHook.kind === "failed") {
+      return { ok: false, status: 400, error: "scb_body_read_error" };
+    }
+  }
+
   return {
     ok: true,
     host: decision.host,
     port: decision.port,
-    path: decision.path,
+    path: outPath,
     headers: decision.headers,
   };
 }
@@ -273,16 +666,24 @@ function sendNodeJsonError(
   res: ServerResponse,
   status: number,
   error: string,
+  message?: string,
+  closeConnection = false,
 ): void {
   if (res.destroyed || res.headersSent) {
     return;
   }
-  const payload = JSON.stringify({ error });
-  res.writeHead(status, {
+  const payload = JSON.stringify(
+    message !== undefined ? { error, message } : { error },
+  );
+  const headers: Record<string, string> = {
     "content-type": "application/json",
     "content-length": String(Buffer.byteLength(payload)),
     "cache-control": "private, no-store",
-  });
+  };
+  if (closeConnection) {
+    headers["connection"] = "close";
+  }
+  res.writeHead(status, headers);
   res.end(payload);
 }
 
@@ -311,6 +712,8 @@ export function createVercelSandboxNodeHandler(
       rawPairs.push([req.rawHeaders[i]!, req.rawHeaders[i + 1]!]);
     }
 
+    const bodyReader = createNodeBodyReader(req);
+
     let evaluated: CoreEvaluationStepResult;
     try {
       evaluated = await evaluateForwardedRequest(
@@ -318,17 +721,38 @@ export function createVercelSandboxNodeHandler(
         rawPairs,
         verifier,
         options,
+        bodyReader,
       );
     } catch {
       req.resume();
-      sendNodeJsonError(res, 503, "scb_store_error");
+      const bodyKind = bodyReader.getState().kind;
+      sendNodeJsonError(
+        res,
+        503,
+        "scb_store_error",
+        undefined,
+        bodyKind === "exceeded" || bodyKind === "failed",
+      );
       return;
     }
     if (!evaluated.ok) {
       req.resume();
-      sendNodeJsonError(res, evaluated.status, evaluated.error);
+      const bodyKind = bodyReader.getState().kind;
+      sendNodeJsonError(
+        res,
+        evaluated.status,
+        evaluated.error,
+        evaluated.message,
+        bodyKind === "exceeded" || bodyKind === "failed",
+      );
       return;
     }
+
+    const bodyState = bodyReader.getState();
+    const upstreamBody: Readable =
+      bodyState.kind === "buffered"
+        ? Readable.from([Buffer.from(bodyState.data)])
+        : req;
 
     try {
       const upstream = await transport({
@@ -337,7 +761,7 @@ export function createVercelSandboxNodeHandler(
         port: evaluated.port,
         path: evaluated.path,
         headers: evaluated.headers,
-        body: req,
+        body: upstreamBody,
       });
 
       const outHeaderDict: Record<string, string | string[]> = {};
@@ -399,6 +823,8 @@ export function createVercelSandboxFetchHandler(
       rawPairs.push([name, value]);
     });
 
+    const bodyReader = createFetchBodyReader(req);
+
     let evaluated: CoreEvaluationStepResult;
     try {
       evaluated = await evaluateForwardedRequest(
@@ -406,6 +832,7 @@ export function createVercelSandboxFetchHandler(
         rawPairs,
         verifier,
         options,
+        bodyReader,
       );
     } catch {
       return new Response(JSON.stringify({ error: "scb_store_error" }), {
@@ -417,7 +844,11 @@ export function createVercelSandboxFetchHandler(
       });
     }
     if (!evaluated.ok) {
-      return new Response(JSON.stringify({ error: evaluated.error }), {
+      const bodyPayload =
+        evaluated.message !== undefined
+          ? { error: evaluated.error, message: evaluated.message }
+          : { error: evaluated.error };
+      return new Response(JSON.stringify(bodyPayload), {
         status: evaluated.status,
         headers: {
           "content-type": "application/json",
@@ -445,15 +876,24 @@ export function createVercelSandboxFetchHandler(
         : `${evaluated.host}:${evaluated.port}`;
     const upstreamUrl = `https://${authority}${evaluated.path}`;
     const methodUpper = req.method.toUpperCase();
+    const bodyState = bodyReader.getState();
     const hasBody =
-      methodUpper !== "GET" && methodUpper !== "HEAD" && req.body !== null;
+      methodUpper !== "GET" &&
+      methodUpper !== "HEAD" &&
+      (bodyState.kind === "buffered"
+        ? bodyState.data.byteLength > 0
+        : req.body !== null);
 
     try {
       const init: RequestInit & { duplex?: "half" } = {
         method: req.method,
         headers: outHeaders,
         redirect: "manual",
-        ...(hasBody ? { body: req.body, duplex: "half" } : {}),
+        ...(hasBody
+          ? bodyState.kind === "buffered"
+            ? { body: bodyState.data }
+            : { body: req.body, duplex: "half" }
+          : {}),
       };
       const upstreamRes = await upstreamFetch(upstreamUrl, init);
       const respHeaders = new Headers(upstreamRes.headers);

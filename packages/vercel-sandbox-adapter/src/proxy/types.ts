@@ -4,10 +4,13 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Readable } from "node:stream";
 import type {
   ScbCapability,
+  ScbGrantMode,
+  ScbProfile,
   ScbRawHeader,
   ScbSessionTombstone,
 } from "@scb/core";
 import type {
+  MaybePromise,
   ScbMutableSessionGrantStore,
   ScbSandboxSessionKey,
   ScbSessionGrantStore,
@@ -110,6 +113,53 @@ export type UpstreamNodeTransport = (
 
 export type UnknownSessionPolicy = "deny" | "passthrough";
 
+export type ScbMatchedGrantMetadata = {
+  readonly grantId: string;
+  readonly profileId: string;
+  readonly mode: ScbGrantMode;
+  readonly expiresAt: string | null;
+  readonly profile: ScbProfile;
+  /** Any `x-*` extension fields carried on the matched grant (never includes `bindings` or secret bytes). */
+  readonly extensions: Readonly<Record<`x-${string}`, unknown>>;
+};
+
+export type AuthorizeMatchedRequestContext = {
+  readonly method: string;
+  readonly host: string;
+  readonly port: number;
+  /** Strictly canonicalized RFC 3986 path (excluding query string). */
+  readonly canonicalPath: string;
+  /** Guest request-target path plus optional `?query` prior to credential substitution. */
+  readonly rawPath: string;
+  /** Guest query string without leading `?`, or `null` when absent (prior to credential substitution). */
+  readonly rawQuery: string | null;
+  /** Guest request headers prior to credential substitution (never contains substituted secrets). */
+  readonly headers: readonly ScbRawHeader[];
+  readonly session: ScbSandboxSessionKey;
+  readonly claims: VerifiedSandboxOidcClaims;
+  readonly matchedGrantIds: readonly string[];
+  readonly matchedGrants: readonly ScbMatchedGrantMetadata[];
+  /**
+   * Opt-in bounded reader for the raw request body. When never called, the
+   * request body continues streaming directly to upstream without buffering.
+   * Returns `null` if the body exceeds `maxBytes` (default `1_048_576` bytes).
+   */
+  readonly readBody: (maxBytes?: number) => Promise<Uint8Array | null>;
+};
+
+export type AuthorizeMatchedRequestDecision =
+  | { readonly allow: true }
+  | {
+      readonly allow: false;
+      readonly status?: number;
+      readonly code?: string;
+      readonly message?: string;
+    };
+
+export type AuthorizeMatchedRequestHook = (
+  ctx: AuthorizeMatchedRequestContext,
+) => MaybePromise<AuthorizeMatchedRequestDecision>;
+
 export type VercelSandboxProxyCommonOptions = {
   readonly forwardURL: string;
   readonly allowedTeamIds: readonly string[];
@@ -119,6 +169,12 @@ export type VercelSandboxProxyCommonOptions = {
   readonly onUnknownSession?: UnknownSessionPolicy;
   /** Capabilities advertised by the evaluator. Defaults to `DEFAULT_EVALUATOR_CAPABILITIES`. */
   readonly capabilities?: readonly ScbCapability[];
+  /**
+   * Optional provider-agnostic L7 policy hook invoked after OIDC verification
+   * and SCB grant evaluation whenever at least one grant matches the request
+   * (`matchedGrantIds.length > 0`), before forwarding upstream.
+   */
+  readonly authorizeMatchedRequest?: AuthorizeMatchedRequestHook;
   /** Optional pre-built OIDC verifier (overrides `oidcIssuerBaseUrl` / `jwksFetch`). */
   readonly oidcVerifier?: SandboxOidcVerifier;
   readonly oidcIssuerBaseUrl?: string;

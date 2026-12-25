@@ -19,8 +19,8 @@ Zero-dependency TypeScript adapter implementing [RFC 0002](../../rfcs/0002-verce
 
 ### `@scb/vercel-sandbox-adapter/proxy` (Node.js 24+ runtime)
 
-- `createVercelSandboxNodeHandler(options)` — primary full-conformance `IncomingMessage` / `ServerResponse` handler (`SCB-01`–`SCB-19`, raw `req.rawHeaders`, raw `Vercel-Forwarded-Path`, DNS-pinned SSRF protection)
-- `createVercelSandboxFetchHandler(options)` — opt-in Web Fetch `(Request) => Promise<Response>` handler for Next.js App Router / Vercel Functions
+- `createVercelSandboxNodeHandler(options)` — primary full-conformance `IncomingMessage` / `ServerResponse` handler (`SCB-01`–`SCB-19`, raw `req.rawHeaders`, raw `Vercel-Forwarded-Path`, DNS-pinned SSRF protection, optional `authorizeMatchedRequest` L7 policy hook)
+- `createVercelSandboxFetchHandler(options)` — opt-in Web Fetch `(Request) => Promise<Response>` handler for Next.js App Router / Vercel Functions (supports `authorizeMatchedRequest`)
 - `createSandboxOidcVerifier(options)` — zero-dependency RS256 JWKS verifier for `Vercel-Sandbox-Oidc-Token`
 - `createInMemorySessionGrantStore()` — in-memory `ScbMutableSessionGrantStore` enforcing §7.2 refresh/revocation invariants and permanent placeholder tombstones
 - `sealSessionState` / `openSessionState` / `formatSessionKey` — AES-256-GCM AAD-bound session sealing for external KV/Redis stores

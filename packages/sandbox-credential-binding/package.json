@@ -1,0 +1,57 @@
+{
+  "name": "sandbox-credential-binding",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript core, session binder, and Vercel Sandbox RFC 0002 forwardURL egress proxy for Sandbox Credential Binding (SCB) v0.1.",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "homepage": "https://sandbox-credential-binding.labs.vercel.dev",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/vercel-labs/sandbox-credential-binding.git",
+    "directory": "packages/sandbox-credential-binding"
+  },
+  "bugs": {
+    "url": "https://github.com/vercel-labs/sandbox-credential-binding/issues"
+  },
+  "keywords": [
+    "sandbox",
+    "credential-binding",
+    "scb",
+    "agent-security",
+    "egress-proxy",
+    "vercel-sandbox",
+    "oidc",
+    "zero-trust"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./vercel-sandbox": {
+      "types": "./dist/vercel-sandbox/index.d.ts",
+      "default": "./dist/vercel-sandbox/index.js"
+    },
+    "./vercel-sandbox/proxy": {
+      "types": "./dist/vercel-sandbox/proxy/index.d.ts",
+      "default": "./dist/vercel-sandbox/proxy/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs"
+  }
+}

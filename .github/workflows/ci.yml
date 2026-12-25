@@ -77,6 +77,22 @@ jobs:
         working-directory: packages/vercel-sandbox-adapter
         run: node --test test/*.test.ts
 
+      - name: Build & smoke-test unified sandbox-credential-binding package
+        working-directory: .
+        run: |
+          node packages/sandbox-credential-binding/scripts/build.mjs
+          node --input-type=module -e '
+            import * as root from "./packages/sandbox-credential-binding/dist/index.js";
+            import * as vs from "./packages/sandbox-credential-binding/dist/vercel-sandbox/index.js";
+            import * as proxy from "./packages/sandbox-credential-binding/dist/vercel-sandbox/proxy/index.js";
+            if (typeof root.evaluateScbHttpRequest !== "function") throw new Error("missing evaluateScbHttpRequest");
+            if (typeof vs.lowerScbGrantsToForwardPolicy !== "function") throw new Error("missing lowerScbGrantsToForwardPolicy");
+            if (typeof vs.createForwardedScbBinder !== "function") throw new Error("missing createForwardedScbBinder");
+            if (typeof proxy.createVercelSandboxNodeHandler !== "function") throw new Error("missing createVercelSandboxNodeHandler");
+            if (typeof proxy.sealSessionState !== "function") throw new Error("missing sealSessionState");
+            console.log("Verified compiled dist builds for sandbox-credential-binding.");
+          '
+
       - name: Smoke-test emitted package builds
         working-directory: .
         run: |

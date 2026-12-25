@@ -25,6 +25,7 @@ use:
 - [`conformance/v0.1/`](conformance/v0.1/) — Declarative JSON conformance vectors (`SCB-01.json`–`SCB-21.json`) and admission validation corpus (`admission/cases.json`).
 - [`packages/scb-core/`](packages/scb-core/) — Zero-dependency TypeScript core types, strict validator, HTTP request evaluator, `ScbSessionBinder` interface, placeholder minter, and glob/host utilities.
 - [`packages/vercel-sandbox-adapter/`](packages/vercel-sandbox-adapter/) — Zero-dependency TypeScript RFC 0002 adapter for `@vercel/sandbox@5.1.0`: secret-free `forwardURL` compiler, `createForwardedScbBinder`, and session-scoped OIDC egress proxy (`@scb/vercel-sandbox-adapter/proxy`).
+- [`packages/sandbox-credential-binding/`](packages/sandbox-credential-binding/) — Unified, publishable zero-dependency npm package (`sandbox-credential-binding`) exporting `.`, `./vercel-sandbox`, and `./vercel-sandbox/proxy`.
 - [`site/`](site/) — Documentation website (Next.js + Geistdocs/Fumadocs).
 - [`locald.toml`](locald.toml) — Optional local dev preview configuration (`https://scb.localhost`).
 

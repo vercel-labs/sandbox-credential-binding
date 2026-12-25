@@ -1,6 +1,6 @@
 {
   "name": "sandbox-credential-binding",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency TypeScript core, session binder, and Vercel Sandbox RFC 0002 forwardURL egress proxy for Sandbox Credential Binding (SCB) v0.1.",
   "license": "MIT",
   "type": "module",

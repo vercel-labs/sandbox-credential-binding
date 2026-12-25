@@ -1840,7 +1840,7 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
         return new Response(JSON.stringify({ ok: true }), { status: 200 });
       },
       authorizeMatchedRequest: async (ctx) => {
-        const [a, b] = await Promise.all([ctx.readBody(4), ctx.readBody(64)]);
+        const [a, b] = await Promise.all([ctx.readBody(32), ctx.readBody(64)]);
         concurrentBodies.push(
           a ? new TextDecoder().decode(a) : null,
           b ? new TextDecoder().decode(b) : null,
@@ -1863,8 +1863,91 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
       }),
     );
     assert.equal(concurrentRes.status, 200);
-    assert.deepEqual(concurrentBodies, [null, "FIRSTSECON"]);
+    assert.deepEqual(concurrentBodies, ["FIRSTSECON", "FIRSTSECON"]);
     assert.deepEqual(seenUpstream, ["FIRSTSECON"]);
+
+    // 1b. Subsequent readBody() with a smaller limit fails closed (413) even if the hook returns allow: true.
+    let upstreamCalledOnSmallerLimit = false;
+    const smallerLimitHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () => {
+        upstreamCalledOnSmallerLimit = true;
+        return new Response("should not happen", { status: 200 });
+      },
+      authorizeMatchedRequest: async (ctx) => {
+        const full = await ctx.readBody(64);
+        assert.equal(full ? new TextDecoder().decode(full) : null, "FIRSTSECON");
+        const tight = await ctx.readBody(4);
+        assert.equal(tight, null);
+        return { allow: true };
+      },
+    });
+    const smallerRes = await smallerLimitHandler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/smaller-limit",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+        body: "FIRSTSECON",
+      }),
+    );
+    assert.equal(smallerRes.status, 413);
+    assert.deepEqual(await smallerRes.json(), { error: "scb_payload_too_large" });
+    assert.equal(upstreamCalledOnSmallerLimit, false);
+
+    // 1c. Oversized body on a cloned Request with an unread sibling branch must not stall in reader.cancel().
+    const cloneOversizedHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () => new Response("should not happen", { status: 200 }),
+      authorizeMatchedRequest: async (ctx) => {
+        const body = await ctx.readBody(8);
+        if (!body) {
+          return { allow: false, status: 413, code: "policy_body_too_large" };
+        }
+        return { allow: true };
+      },
+    });
+    const streamingOrig = new Request(FORWARD_URL, {
+      method: "POST",
+      headers: {
+        "vercel-sandbox-oidc-token": jwt,
+        "vercel-forwarded-host": "api.example.test",
+        "vercel-forwarded-scheme": "https",
+        "vercel-forwarded-path": "/v1/cloned-oversized",
+        authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+      },
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          controller.enqueue(new TextEncoder().encode("0123456789ABCDEF"));
+        },
+      }),
+      // @ts-expect-error Node undici requires duplex for ReadableStream request bodies.
+      duplex: "half",
+    });
+    const clonedReq = streamingOrig.clone();
+    const cloneRes = await Promise.race([
+      cloneOversizedHandler(clonedReq),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("cloned Request readBody stalled in reader.cancel()")), 1000),
+      ),
+    ]);
+    assert.equal(cloneRes.status, 413);
+    assert.deepEqual(await cloneRes.json(), { error: "policy_body_too_large" });
+    await streamingOrig.body?.cancel().catch(() => {});
 
     // 2. Mid-stream error caught by hook returning { allow: true } must fail closed without calling upstream.
     let upstreamCalledOnError = false;

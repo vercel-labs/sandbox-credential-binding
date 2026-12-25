@@ -233,7 +233,13 @@ function createNodeBodyReader(req: IncomingMessage): {
     limit: number,
   ): Uint8Array | null => {
     if (data === null) return null;
-    return data.byteLength <= limit ? data : null;
+    if (data.byteLength > limit) {
+      // Any readBody(maxBytes) call that rejects an oversized body fails closed
+      // with 413 regardless of call order.
+      state = { kind: "exceeded" };
+      return null;
+    }
+    return data;
   };
 
   const readBody = (maxBytes?: number): Promise<Uint8Array | null> => {
@@ -367,7 +373,13 @@ function createFetchBodyReader(req: Request): {
     limit: number,
   ): Uint8Array | null => {
     if (data === null) return null;
-    return data.byteLength <= limit ? data : null;
+    if (data.byteLength > limit) {
+      // Any readBody(maxBytes) call that rejects an oversized body fails closed
+      // with 413 regardless of call order.
+      state = { kind: "exceeded" };
+      return null;
+    }
+    return data;
   };
 
   const readBody = (maxBytes?: number): Promise<Uint8Array | null> => {
@@ -410,7 +422,9 @@ function createFetchBodyReader(req: Request): {
             if (total > activeLimit) {
               state = { kind: "exceeded" };
               chunks.length = 0;
-              await reader.cancel().catch(() => {});
+              // Do not await reader.cancel(): on a cloned Request (WHATWG tee),
+              // cancel() stalls until the unread sibling branch is also canceled.
+              void reader.cancel().catch(() => {});
               return null;
             }
             chunks.push(value);

@@ -2162,7 +2162,7 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     }
   });
 
-  it("supports multi-tenant tenantMode: 'grant-store' with zero JWKS fetches for unknown sessions, single store read, and bounded LRU JWKS eviction", async () => {
+  it("supports multi-tenant tenantMode: 'grant-store' with zero JWKS fetches for unknown sessions, post-JWKS revocation safety, and bounded LRU JWKS eviction", async () => {
     const keyAlpha = makeRsaKeypair("kid-alpha");
     const keyBeta = makeRsaKeypair("kid-beta");
     const keyGamma = makeRsaKeypair("kid-gamma");
@@ -2293,7 +2293,7 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     assert.equal(forgedRes.status, 401);
     assert.deepEqual(seenAuth, []);
 
-    // 4. Registered sessions across three customer teams succeed with 1 store read each
+    // 4. Registered sessions across three customer teams succeed with fresh post-JWKS reads
     //    and LRU eviction (maxJwksCacheEntries: 2) evicts team_alpha after team_beta + team_gamma.
     const alphaJwt = signJwt(
       { alg: "RS256", kid: "kid-alpha" },
@@ -2328,7 +2328,11 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
 
     const readsBeforeAlpha = storeReads;
     assert.equal((await handler(makeReq(alphaJwt))).status, 200);
-    assert.equal(storeReads, readsBeforeAlpha + 1, "expected exactly one grantStore read");
+    assert.equal(
+      storeReads,
+      readsBeforeAlpha + 2,
+      "expected pre-JWKS admission lookup plus fresh post-verification grantStore read",
+    );
 
     assert.equal((await handler(makeReq(betaJwt))).status, 200);
     assert.equal((await handler(makeReq(gammaJwt))).status, 200);
@@ -2346,7 +2350,36 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
       "Bearer secret_alpha",
     ]);
 
-    // 5. Custom oidcVerifier whose verified claims differ from unverifiedKey must NOT reuse preloadedState.
+    // 5. Concurrent SCB-09 revocation during JWKS retrieval is observed post-verification.
+    const raceStore = createInMemorySessionGrantStore();
+    const raceKey = {
+      teamId: "team_alpha",
+      projectId: "prj_alpha",
+      sessionId: "sbx_alpha_1",
+    };
+    raceStore.putSessionGrants(raceKey, [makeBearerGrant("secret_revoked_in_flight")]);
+    let raceForwarded = false;
+    const raceHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      tenantMode: "grant-store",
+      grantStore: raceStore,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () => {
+        // Simulate revocation completing while JWKS fetch is in flight.
+        raceStore.revokeSessionGrant(raceKey, "gr-bearer");
+        return new Response(JSON.stringify({ keys: [keyAlpha.jwk] }), { status: 200 });
+      },
+      upstreamFetch: async () => {
+        raceForwarded = true;
+        return new Response("must not forward", { status: 200 });
+      },
+    });
+    const raceRes = await raceHandler(makeReq(alphaJwt));
+    assert.equal(raceRes.status, 403);
+    assert.deepEqual(await raceRes.json(), { error: "scb_grant_revoked" });
+    assert.equal(raceForwarded, false);
+
+    // 6. Custom oidcVerifier whose verified claims differ from unverifiedKey reads fresh state for verified claims.
     const mismatchedHandler = createVercelSandboxFetchHandler({
       forwardURL: FORWARD_URL,
       tenantMode: "grant-store",
@@ -2392,7 +2425,7 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     store.putSessionGrants(sessionKey, [makeBearerGrant(SECRET)]);
 
     const summaries: ScbProxyRequestSummary[] = [];
-    let shouldThrowInHook = false;
+    let throwMode: "none" | "sync" | "async" = "none";
     const handler = createVercelSandboxFetchHandler({
       forwardURL: FORWARD_URL,
       allowedTeamIds: [TEAM_ID],
@@ -2403,8 +2436,11 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
       upstreamFetch: async () => new Response("ok", { status: 201 }),
       onRequestComplete: (summary) => {
         summaries.push(summary);
-        if (shouldThrowInHook) {
+        if (throwMode === "sync") {
           throw new Error("telemetry sink down");
+        }
+        if (throwMode === "async") {
+          return Promise.reject(new Error("async telemetry sink down"));
         }
       },
     });
@@ -2430,8 +2466,9 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     );
     assert.equal(rOk.status, 201);
 
-    // 2. Unauthenticated passthrough reports action: "forward" with empty matchedGrantIds.
-    shouldThrowInHook = true;
+    // 2. Unauthenticated passthrough reports action: "forward" with empty matchedGrantIds;
+    //    both sync throws and async rejections in onRequestComplete are isolated.
+    throwMode = "sync";
     const rPass = await handler(
       new Request(FORWARD_URL, {
         method: "GET",
@@ -2444,7 +2481,36 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
       }),
     );
     assert.equal(rPass.status, 201, "throwing onRequestComplete must not break response");
-    shouldThrowInHook = false;
+
+    let unhandledRejectionSeen = false;
+    const onUnhandled = () => {
+      unhandledRejectionSeen = true;
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      throwMode = "async";
+      const rAsyncPass = await handler(
+        new Request(FORWARD_URL, {
+          method: "GET",
+          headers: {
+            "vercel-sandbox-oidc-token": jwt,
+            "vercel-forwarded-host": "api.example.test",
+            "vercel-forwarded-scheme": "https",
+            "vercel-forwarded-path": "/v1/public-async",
+          },
+        }),
+      );
+      assert.equal(rAsyncPass.status, 201);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      assert.equal(
+        unhandledRejectionSeen,
+        false,
+        "rejecting async onRequestComplete must not emit unhandledRejection",
+      );
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+      throwMode = "none";
+    }
 
     // 3. Revoked grant reports stage: "evaluate", status: 403, errorCode: "scb_grant_revoked".
     store.revokeSessionGrant(sessionKey, "gr-bearer");
@@ -2475,7 +2541,7 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     );
     assert.equal(rMissing.status, 401);
 
-    assert.equal(summaries.length, 4);
+    assert.equal(summaries.length, 5);
     assert.deepEqual(
       summaries.map((s) => ({
         action: s.action,
@@ -2490,6 +2556,13 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
           stage: "upstream",
           status: 201,
           matchedGrantIds: ["gr-bearer"],
+          errorCode: undefined,
+        },
+        {
+          action: "forward",
+          stage: "upstream",
+          status: 201,
+          matchedGrantIds: [],
           errorCode: undefined,
         },
         {

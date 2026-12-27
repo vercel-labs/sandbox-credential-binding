@@ -218,7 +218,9 @@ function emitRequestComplete(
     return;
   }
   try {
-    options.onRequestComplete(summary);
+    void Promise.resolve(options.onRequestComplete(summary)).catch(() => {
+      // Telemetry callbacks must never interfere with proxy responses or trigger unhandled rejections.
+    });
   } catch {
     // Telemetry callbacks must never interfere with proxy responses.
   }
@@ -532,24 +534,15 @@ async function evaluateForwardedRequest(
   }
 
   const tenantMode = options.tenantMode ?? "allowlist";
-  const preloaded: {
-    key: ScbSandboxSessionKey;
-    state: ScbSessionState | null;
-  }[] = [];
   const verified =
     tenantMode === "grant-store"
       ? await verifier.verify(envelope.oidcToken, {
-          authorizeSession: async (unverifiedKey) => {
-            const snapshotKey: ScbSandboxSessionKey = {
+          authorizeSession: async (unverifiedKey) =>
+            (await options.grantStore.getSessionState({
               teamId: unverifiedKey.teamId,
               projectId: unverifiedKey.projectId,
               sessionId: unverifiedKey.sessionId,
-            };
-            const state = await options.grantStore.getSessionState(snapshotKey);
-            preloaded.length = 0;
-            preloaded.push({ key: snapshotKey, state });
-            return state !== null;
-          },
+            })) !== null,
         })
       : await verifier.verify(envelope.oidcToken);
 
@@ -582,16 +575,10 @@ async function evaluateForwardedRequest(
     sessionId: verified.claims.sandbox_id,
   };
 
-  // Never cache session state internally: call grantStore on every request for synchronous SCB-09 revocation.
-  // Only reuse a pre-JWKS lookup when its key matches the verified OIDC claims identically.
-  const preloadedEntry = preloaded[0];
-  const storedState =
-    preloadedEntry !== undefined &&
-    preloadedEntry.key.teamId === sessionKey.teamId &&
-    preloadedEntry.key.projectId === sessionKey.projectId &&
-    preloadedEntry.key.sessionId === sessionKey.sessionId
-      ? preloadedEntry.state
-      : await options.grantStore.getSessionState(sessionKey);
+  // Never cache or reuse pre-JWKS session state: always read grantStore fresh after
+  // cryptographic OIDC verification so concurrent SCB-09 revocations during JWKS
+  // network retrieval are always observed.
+  const storedState = await options.grantStore.getSessionState(sessionKey);
   let effectiveState: ScbSessionState;
 
   if (storedState === null) {

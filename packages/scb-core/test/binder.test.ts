@@ -33,6 +33,11 @@ describe("@scb/core renderScbGuestArtifacts & ScbSessionBinder", () => {
             ],
             placements: [{ kind: "authorization", scheme: "bearer" }],
           },
+          {
+            id: "org_header",
+            companion: true,
+            placements: [{ kind: "header", name: "x-registry-org" }],
+          },
         ],
         endpoints: [{ host: "registry.npmjs.org", port: 443 }],
       },
@@ -40,6 +45,9 @@ describe("@scb/core renderScbGuestArtifacts & ScbSessionBinder", () => {
         token: {
           placeholder: "scb_ph_v1_npmGuestArtifactPlaceholder01",
           secret: { kind: "inline", value: "npm_REAL_SECRET_NEVER_RENDERED" },
+        },
+        org_header: {
+          secret: { kind: "inline", value: "org_REAL_COMPANION_NEVER_RENDERED" },
         },
       },
     };
@@ -93,6 +101,7 @@ describe("@scb/core renderScbGuestArtifacts & ScbSessionBinder", () => {
 
     const serialized = JSON.stringify(artifacts);
     assert.equal(serialized.includes("npm_REAL_SECRET_NEVER_RENDERED"), false);
+    assert.equal(serialized.includes("org_REAL_COMPANION_NEVER_RENDERED"), false);
     assert.equal(serialized.includes("ai_REAL_INJECT_SECRET_NEVER_RENDERED"), false);
   });
 

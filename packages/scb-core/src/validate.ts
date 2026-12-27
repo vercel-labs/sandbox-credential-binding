@@ -92,6 +92,7 @@ const CREDENTIAL_KEYS = new Set([
   "files",
   "placements",
   "required",
+  "companion",
 ]);
 
 const FILE_KEYS = new Set(["path", "content", "mode"]);
@@ -115,6 +116,7 @@ const CAPABILITY_ORDER: ScbCapability[] = [
   "scb.core",
   "scb.l7_rules",
   "scb.inject",
+  "scb.companion",
   "scb.basic_username",
   "scb.query",
   "scb.path_template",
@@ -304,6 +306,9 @@ export function computeRequiredCapabilities(grant: ScbGrant): ScbCapability[] {
     }
   }
   for (const cred of grant.profile.credentials) {
+    if (cred.companion === true) {
+      caps.add("scb.companion");
+    }
     for (const placement of cred.placements) {
       switch (placement.kind) {
         case "authorization_basic_username":
@@ -549,6 +554,29 @@ function validateCredential(
     reasons.push(`${path}.required: must be a boolean`);
   }
 
+  if (raw.companion !== undefined && typeof raw.companion !== "boolean") {
+    reasons.push(`${path}.companion: must be a boolean`);
+  }
+  const isCompanion = raw.companion === true;
+  if (isCompanion) {
+    if (mode === "inject") {
+      reasons.push(
+        `${path}.companion: companion credentials are only valid in mode "placeholder" grants`,
+      );
+    }
+    if (raw.env !== undefined) {
+      reasons.push(`${path}.env: companion credentials must not declare env`);
+    }
+    if (raw.files !== undefined) {
+      reasons.push(`${path}.files: companion credentials must not declare files`);
+    }
+    if (raw.placeholder_prefix !== undefined) {
+      reasons.push(
+        `${path}.placeholder_prefix: companion credentials must not declare placeholder_prefix`,
+      );
+    }
+  }
+
   if (!Array.isArray(raw.placements) || raw.placements.length === 0) {
     reasons.push(`${path}.placements: must be a non-empty array`);
   } else {
@@ -567,7 +595,17 @@ function validateCredential(
       }
     }
 
-    if (mode === "inject") {
+    if (isCompanion) {
+      if (raw.placements.length !== 1) {
+        reasons.push(
+          `${path}.placements: companion credentials require exactly one header placement`,
+        );
+      } else if (validPlacements.length === 1 && validPlacements[0]!.kind !== "header") {
+        reasons.push(
+          `${path}.placements[0]: companion credentials only support placement kind "header"`,
+        );
+      }
+    } else if (mode === "inject") {
       if (raw.placements.length !== 1) {
         reasons.push(
           `${path}.placements: mode "inject" requires exactly one placement per credential (§6.1 Step 5)`,
@@ -788,6 +826,17 @@ function validateProfile(
                   ),
                 )
               : new Set<string>();
+        const hasCompanionOnEndpoint = [...epCreds].some(
+          (cid) => credMap.get(cid)?.companion === true,
+        );
+        const hasNonCompanionOnEndpoint = [...epCreds].some(
+          (cid) => credMap.get(cid)?.companion !== true,
+        );
+        if (hasCompanionOnEndpoint && !hasNonCompanionOnEndpoint) {
+          reasons.push(
+            `grant.profile.endpoints[${i}]: endpoint "${ep.host}:${port}" authorizes companion credential(s) without any placeholder credential to trigger them`,
+          );
+        }
         for (const prev of parsedEndpoints) {
           if (prev.port !== port || !hostsOverlap(prev.host, ep.host)) {
             continue;
@@ -851,10 +900,12 @@ function validateBindings(
       PLACEHOLDER_PREFIX_RE.test(cred.placeholder_prefix)
         ? cred.placeholder_prefix
         : DEFAULT_PLACEHOLDER_PREFIX;
-    if (mode === "inject") {
+    if (mode === "inject" || cred.companion === true) {
       if (binding.placeholder !== undefined) {
         reasons.push(
-          `${bPath}.placeholder: must be omitted when mode is "inject" (§4.4.2)`,
+          cred.companion === true
+            ? `${bPath}.placeholder: must be omitted for companion credentials`
+            : `${bPath}.placeholder: must be omitted when mode is "inject" (§4.4.2)`,
         );
       }
     } else if (binding.placeholder === undefined) {
@@ -1068,6 +1119,81 @@ function findIntraGrantCollision(
       }
     }
   }
+
+  // Companion header slots must not collide with another companion credential
+  // or a placeholder header placement on overlapping endpoints of the same grant.
+  const placeholderHeaderClaims: Array<{
+    credId: string;
+    host: string;
+    port: number;
+    headerLower: string;
+  }> = [];
+  const companionClaims: Array<{
+    credId: string;
+    host: string;
+    port: number;
+    headerLower: string;
+    wireName: string;
+  }> = [];
+  for (const endpoint of grant.profile.endpoints) {
+    const port = endpoint.port ?? 443;
+    const allowedCredIds = endpoint.credentials
+      ? new Set(endpoint.credentials)
+      : null;
+    for (const cred of grant.profile.credentials) {
+      if (
+        !Object.prototype.hasOwnProperty.call(grant.bindings, cred.id) ||
+        (allowedCredIds !== null && !allowedCredIds.has(cred.id))
+      ) {
+        continue;
+      }
+      if (cred.companion === true) {
+        const p = cred.placements[0];
+        if (!p || p.kind !== "header") continue;
+        companionClaims.push({
+          credId: cred.id,
+          host: endpoint.host,
+          port,
+          headerLower: p.name.toLowerCase(),
+          wireName: p.name,
+        });
+      } else {
+        for (const p of cred.placements) {
+          if (p.kind === "header") {
+            placeholderHeaderClaims.push({
+              credId: cred.id,
+              host: endpoint.host,
+              port,
+              headerLower: p.name.toLowerCase(),
+            });
+          }
+        }
+      }
+    }
+  }
+  for (let i = 0; i < companionClaims.length; i += 1) {
+    const comp = companionClaims[i]!;
+    for (const ph of placeholderHeaderClaims) {
+      if (
+        ph.port === comp.port &&
+        ph.headerLower === comp.headerLower &&
+        hostsOverlap(ph.host, comp.host)
+      ) {
+        return `grant "${grant.grant_id}": companion credential "${comp.credId}" collides with placeholder header credential "${ph.credId}" on header "${comp.wireName}" for "${comp.host}:${comp.port}"`;
+      }
+    }
+    for (let j = i + 1; j < companionClaims.length; j += 1) {
+      const other = companionClaims[j]!;
+      if (other.credId === comp.credId) continue;
+      if (
+        other.port === comp.port &&
+        other.headerLower === comp.headerLower &&
+        hostsOverlap(other.host, comp.host)
+      ) {
+        return `grant "${grant.grant_id}": overlapping companion header "${comp.wireName}" between credentials "${comp.credId}" and "${other.credId}" on "${other.host}:${other.port}"`;
+      }
+    }
+  }
   return null;
 }
 
@@ -1146,6 +1272,42 @@ export function validateScbGrant(
   }
 
   const grant = input as unknown as ScbGrant;
+  if (mode === "placeholder") {
+    for (let i = 0; i < grant.profile.endpoints.length; i += 1) {
+      const ep = grant.profile.endpoints[i]!;
+      const allowed = ep.credentials
+        ? new Set(ep.credentials)
+        : new Set(grant.profile.credentials.map((c) => c.id));
+      let hasBoundCompanion = false;
+      let hasBoundPlaceholder = false;
+      for (const cred of grant.profile.credentials) {
+        if (
+          !allowed.has(cred.id) ||
+          !Object.prototype.hasOwnProperty.call(grant.bindings, cred.id)
+        ) {
+          continue;
+        }
+        if (cred.companion === true) {
+          hasBoundCompanion = true;
+        } else {
+          hasBoundPlaceholder = true;
+        }
+      }
+      if (hasBoundCompanion && !hasBoundPlaceholder) {
+        reasons.push(
+          `grant.profile.endpoints[${i}]: endpoint "${ep.host}:${ep.port ?? 443}" authorizes bound companion credential(s) without any bound placeholder credential to trigger them`,
+        );
+      }
+    }
+    if (reasons.length > 0) {
+      return {
+        ok: false,
+        error: "scb_invalid_grant",
+        reasons,
+      };
+    }
+  }
+
   const collision = findIntraGrantCollision(grant, mode);
   if (collision !== null) {
     return {

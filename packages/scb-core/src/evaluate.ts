@@ -31,6 +31,7 @@ export const DEFAULT_EVALUATOR_CAPABILITIES: readonly ScbCapability[] = [
   "scb.core",
   "scb.l7_rules",
   "scb.inject",
+  "scb.companion",
   "scb.basic_username",
   "scb.query",
 ];
@@ -1076,12 +1077,14 @@ export function evaluateScbHttpRequest(
 
   // Step 3: Match known placeholders across ALL extracted candidates (§6.5 Step 3).
   const scheduledHeaderSubs = new Map<number, ScheduledHeaderSub>();
+  const scheduledHeaderNames = new Map<string, string>();
   const scheduledBasicSubs = new Map<
     number,
     { headerName: string; user: string; pass: string }
   >();
   const scheduledQuerySubs = new Map<number, ScheduledQuerySub>();
   const matchedGrantIds = new Set<string>();
+  const matchedEndpointsByGrant = new Map<string, Set<ScbEndpointDeclaration>>();
 
   for (const candidate of candidates) {
     const owner = findPlaceholderOwner(placeholderOwners, candidate.value);
@@ -1191,8 +1194,20 @@ export function evaluateScbHttpRequest(
 
     // Schedule substitution.
     matchedGrantIds.add(owner.grant.grant_id);
+    let grantMatchedEndpoints = matchedEndpointsByGrant.get(owner.grant.grant_id);
+    if (!grantMatchedEndpoints) {
+      grantMatchedEndpoints = new Set<ScbEndpointDeclaration>();
+      matchedEndpointsByGrant.set(owner.grant.grant_id, grantMatchedEndpoints);
+    }
+    for (const matchingEndpoint of matchingEndpoints) {
+      grantMatchedEndpoints.add(matchingEndpoint);
+    }
     switch (candidate.kind) {
       case "authorization":
+        scheduledHeaderNames.set(
+          request.rawHeaders[candidate.headerIndex]![0].toLowerCase(),
+          owner.grant.grant_id,
+        );
         scheduledHeaderSubs.set(candidate.headerIndex, {
           headerIndex: candidate.headerIndex,
           headerName: request.rawHeaders[candidate.headerIndex]![0],
@@ -1214,6 +1229,10 @@ export function evaluateScbHttpRequest(
         }
         const reencoded = encodeBase64Bytes(
           textEncoder.encode(`${basic.user}:${basic.pass}`),
+        );
+        scheduledHeaderNames.set(
+          basic.headerName.toLowerCase(),
+          owner.grant.grant_id,
         );
         scheduledHeaderSubs.set(candidate.headerIndex, {
           headerIndex: candidate.headerIndex,
@@ -1238,6 +1257,10 @@ export function evaluateScbHttpRequest(
         const reencoded = encodeBase64Bytes(
           textEncoder.encode(`${basic.user}:${basic.pass}`),
         );
+        scheduledHeaderNames.set(
+          basic.headerName.toLowerCase(),
+          owner.grant.grant_id,
+        );
         scheduledHeaderSubs.set(candidate.headerIndex, {
           headerIndex: candidate.headerIndex,
           headerName: basic.headerName,
@@ -1247,6 +1270,10 @@ export function evaluateScbHttpRequest(
         break;
       }
       case "header":
+        scheduledHeaderNames.set(
+          candidate.rawHeaderName.toLowerCase(),
+          owner.grant.grant_id,
+        );
         scheduledHeaderSubs.set(candidate.headerIndex, {
           headerIndex: candidate.headerIndex,
           headerName: candidate.rawHeaderName,
@@ -1265,7 +1292,8 @@ export function evaluateScbHttpRequest(
     }
   }
 
-  // Step 4: Evaluate mode: "inject" grants (§6.5 Step 4, SCB-17).
+  // Step 3b & Step 4: Evaluate companion headers on matched placeholder grants
+  // (scb.companion) and mode: "inject" grants (§6.5 Step 4, SCB-17).
   const injectHeadersToSet = new Map<
     string,
     { wireName: string; value: string; grantId: string; credId: string }
@@ -1274,6 +1302,84 @@ export function evaluateScbHttpRequest(
     string,
     { encodedValue: string; grantId: string; credId: string }
   >();
+
+  if (scheme === "https" && matchedEndpointsByGrant.size > 0) {
+    for (const grant of activeGrants) {
+      const grantMatchedEndpoints = matchedEndpointsByGrant.get(grant.grant_id);
+      if (
+        (grant.mode ?? "placeholder") !== "placeholder" ||
+        !grantMatchedEndpoints
+      ) {
+        continue;
+      }
+      for (const cred of grant.profile.credentials) {
+        if (cred.companion !== true) {
+          continue;
+        }
+        const binding = grant.bindings[cred.id];
+        if (!binding || binding.secret.kind !== "inline") {
+          continue;
+        }
+        const placement = cred.placements[0];
+        if (!placement || placement.kind !== "header") {
+          continue;
+        }
+        const matchingEndpoints = [...grantMatchedEndpoints].filter((ep) =>
+          endpointAuthorizesCredential(ep, cred.id),
+        );
+        if (matchingEndpoints.length === 0) {
+          continue;
+        }
+        if (!caps.has("scb.companion")) {
+          return reject(
+            403,
+            "scb_placeholder_misbound",
+            "scb.companion capability is not enabled",
+          );
+        }
+        for (const ep of matchingEndpoints) {
+          if (ep.rules && ep.rules.length > 0) {
+            if (
+              !caps.has("scb.l7_rules") ||
+              !evaluateEndpointRules(ep.rules, request.method, canonicalPath)
+            ) {
+              return reject(
+                403,
+                "scb_endpoint_denied",
+                `request ${request.method} ${canonicalPath} denied by companion endpoint rules`,
+              );
+            }
+          }
+        }
+        const lower = placement.name.toLowerCase();
+        const phConflictGrant = scheduledHeaderNames.get(lower);
+        if (phConflictGrant !== undefined) {
+          return reject(
+            403,
+            "scb_grant_conflict",
+            `conflicting companion header "${placement.name}" from grant "${grant.grant_id}" collides with placeholder header substitution from grant "${phConflictGrant}"`,
+          );
+        }
+        const prev = injectHeadersToSet.get(lower);
+        if (
+          prev &&
+          (prev.grantId !== grant.grant_id || prev.credId !== cred.id)
+        ) {
+          return reject(
+            403,
+            "scb_grant_conflict",
+            `conflicting companion header "${placement.name}" between grants "${prev.grantId}" and "${grant.grant_id}"`,
+          );
+        }
+        injectHeadersToSet.set(lower, {
+          wireName: placement.name,
+          value: `${placement.prefix ?? ""}${binding.secret.value}`,
+          grantId: grant.grant_id,
+          credId: cred.id,
+        });
+      }
+    }
+  }
 
   if (scheme === "https" && caps.has("scb.inject")) {
     for (const grant of activeGrants) {
@@ -1327,6 +1433,14 @@ export function evaluateScbHttpRequest(
             placement.scheme.toLowerCase() === "bearer"
               ? "Bearer"
               : placement.scheme;
+          const phConflictGrant = scheduledHeaderNames.get("authorization");
+          if (phConflictGrant !== undefined) {
+            return reject(
+              403,
+              "scb_grant_conflict",
+              `conflicting inject grant "${grant.grant_id}" collides with placeholder substitution from grant "${phConflictGrant}" on Authorization`,
+            );
+          }
           const prev = injectHeadersToSet.get("authorization");
           if (
             prev &&
@@ -1347,6 +1461,14 @@ export function evaluateScbHttpRequest(
           matchedGrantIds.add(grant.grant_id);
         } else if (placement.kind === "header") {
           const lower = placement.name.toLowerCase();
+          const phConflictGrant = scheduledHeaderNames.get(lower);
+          if (phConflictGrant !== undefined) {
+            return reject(
+              403,
+              "scb_grant_conflict",
+              `conflicting inject grant "${grant.grant_id}" collides with placeholder substitution from grant "${phConflictGrant}" on header "${placement.name}"`,
+            );
+          }
           const prev = injectHeadersToSet.get(lower);
           if (
             prev &&
@@ -1686,6 +1808,11 @@ export function validateScbInPlaceRefresh(
       );
       continue;
     }
+    if ((oldCred.companion === true) !== (nextCred.companion === true)) {
+      reasons.push(
+        `in-place refresh cannot change companion status for credential "${nextCred.id}" (§7.2)`,
+      );
+    }
     const oldPlacements = new Set(oldCred.placements.map(placementCanonicalKey));
     for (const p of nextCred.placements) {
       if (!oldPlacements.has(placementCanonicalKey(p))) {
@@ -1737,6 +1864,41 @@ export function validateScbInPlaceRefresh(
         reasons.push(
           `in-place refresh cannot widen L7 rules on "${nextEp.host}:${nextPort}" for credential "${credId}" beyond existing grant (§7.2)`,
         );
+      }
+    }
+
+    // Companion headers enforce tenant/billing restrictions on an endpoint:
+    // automated in-place refresh must not drop a bound companion credential
+    // while keeping a triggering placeholder credential on an overlapping endpoint.
+    const nextNonCompanionCreds = [...nextCreds].filter(
+      (cid) => oldCredById.get(cid)?.companion !== true,
+    );
+    if (nextNonCompanionCreds.length > 0) {
+      for (const oldEp of existing.profile.endpoints) {
+        if (
+          (oldEp.port ?? 443) !== nextPort ||
+          !hostsOverlap(oldEp.host, nextEp.host)
+        ) {
+          continue;
+        }
+        const oldCreds = endpointAuthorizedCredentialIds(oldEp, existing);
+        const sharesPlaceholder = nextNonCompanionCreds.some((cid) =>
+          oldCreds.has(cid),
+        );
+        if (!sharesPlaceholder) {
+          continue;
+        }
+        for (const oldCredId of oldCreds) {
+          if (
+            oldCredById.get(oldCredId)?.companion === true &&
+            Object.prototype.hasOwnProperty.call(existing.bindings, oldCredId) &&
+            !nextCreds.has(oldCredId)
+          ) {
+            reasons.push(
+              `in-place refresh cannot drop companion credential "${oldCredId}" from "${nextEp.host}:${nextPort}" (§7.2)`,
+            );
+          }
+        }
       }
     }
   }

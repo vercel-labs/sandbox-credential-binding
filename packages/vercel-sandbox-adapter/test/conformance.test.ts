@@ -110,15 +110,16 @@ const EXPECTED_FORWARD_MATRIX: Record<string, ExpectedOutcome> = {
   "SCB-19": { ok: true },
   "SCB-20": { ok: false, error: "scb_unsupported", caps: ["scb.path_template"] },
   "SCB-21": { ok: false, error: "scb_unsupported", caps: ["scb.aws_sigv4"] },
+  "SCB-22": { ok: true },
 };
 
-describe("SCB v0.1 conformance suite (SCB-01..SCB-21) on RFC 0002 forwardURL compiler", () => {
+describe("SCB v0.1 conformance suite (SCB-01..SCB-22) on RFC 0002 forwardURL compiler", () => {
   const fixtures = loadAllFixtures();
 
-  it("loads all 21 conformance vectors SCB-01 through SCB-21", () => {
-    assert.equal(fixtures.length, 21);
+  it("loads all 22 conformance vectors SCB-01 through SCB-22", () => {
+    assert.equal(fixtures.length, 22);
     const ids = fixtures.map((f) => f.fixture.id);
-    for (let i = 1; i <= 21; i += 1) {
+    for (let i = 1; i <= 22; i += 1) {
       const id = `SCB-${String(i).padStart(2, "0")}`;
       assert.ok(ids.includes(id), `missing conformance fixture ${id}`);
     }

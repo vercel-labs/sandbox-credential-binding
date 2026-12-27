@@ -962,6 +962,222 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
     assert.equal(res.status, 403);
     assert.equal(res.error, "scb_grant_revoked");
   });
+
+  it("enforces scb.companion capability gating, duplicate-slot rejection, and §7.2 refresh immutability", () => {
+    const ph = "scb_ph_v1_companionEvalTestToken0001";
+    const grant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-companion-eval",
+      mode: "placeholder",
+      expires_at: "2099-01-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "ai-gateway",
+        credentials: [
+          {
+            id: "token",
+            env: ["VERCEL_TOKEN"],
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+          {
+            id: "team_header",
+            companion: true,
+            placements: [{ kind: "header", name: "x-vercel-ai-gateway-team" }],
+          },
+        ],
+        endpoints: [
+          {
+            host: "ai-gateway.vercel.sh",
+            port: 443,
+            credentials: ["token", "team_header"],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: ph,
+          secret: { kind: "inline", value: "real-vercel-token" },
+        },
+        team_header: {
+          secret: { kind: "inline", value: "team_bound_001" },
+        },
+      },
+    };
+
+    // Without scb.companion capability, matched request fails closed with 403.
+    const unsupported = evaluateScbHttpRequest(
+      {
+        scheme: "https",
+        sni: "ai-gateway.vercel.sh",
+        host: "ai-gateway.vercel.sh",
+        method: "POST",
+        rawPath: "/v1/chat/completions",
+        rawHeaders: [["Authorization", `Bearer ${ph}`]],
+      },
+      { grants: [grant] },
+      {
+        nowMs: Date.parse("2026-12-20T00:00:00.000Z"),
+        capabilities: ["scb.core"],
+      },
+    );
+    assert.equal(unsupported.action, "reject");
+    assert.equal(unsupported.status, 403);
+
+    // Duplicate guest companion header is rejected with 400 scb_duplicate_slot.
+    const dup = evaluateScbHttpRequest(
+      {
+        scheme: "https",
+        sni: "ai-gateway.vercel.sh",
+        host: "ai-gateway.vercel.sh",
+        method: "POST",
+        rawPath: "/v1/chat/completions",
+        rawHeaders: [
+          ["Authorization", `Bearer ${ph}`],
+          ["x-vercel-ai-gateway-team", "team_a"],
+          ["x-vercel-ai-gateway-team", "team_b"],
+        ],
+      },
+      { grants: [grant] },
+      { nowMs: Date.parse("2026-12-20T00:00:00.000Z") },
+    );
+    assert.equal(dup.action, "reject");
+    assert.equal(dup.status, 400);
+    assert.equal(dup.error, "scb_duplicate_slot");
+
+    // §7.2 in-place refresh cannot flip companion status on a credential.
+    const flipped = structuredClone(grant);
+    flipped.profile.credentials[1]!.companion = false;
+    assert.equal(validateScbInPlaceRefresh(grant, flipped).ok, false);
+
+    // §7.2 in-place refresh cannot drop a companion credential from an endpoint
+    // while keeping its triggering placeholder credential.
+    const droppedCompanion = structuredClone(grant);
+    droppedCompanion.profile.endpoints[0]!.credentials = ["token"];
+    const dropRes = validateScbInPlaceRefresh(grant, droppedCompanion);
+    assert.equal(dropRes.ok, false);
+    if (!dropRes.ok) {
+      assert.equal(dropRes.error, "scb_grant_conflict");
+    }
+
+    // Cross-grant collision between a companion header and a placeholder-substituted
+    // header on the same request rejects with 403 scb_grant_conflict (never duplicates).
+    const phHeader = "scb_ph_v1_placeholderHeaderConflict01";
+    const phHeaderGrant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-ph-header",
+      mode: "placeholder",
+      expires_at: "2099-01-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "other-header",
+        credentials: [
+          {
+            id: "hdr",
+            placements: [{ kind: "header", name: "x-vercel-ai-gateway-team" }],
+          },
+        ],
+        endpoints: [{ host: "ai-gateway.vercel.sh", port: 443 }],
+      },
+      bindings: {
+        hdr: {
+          placeholder: phHeader,
+          secret: { kind: "inline", value: "real-hdr-val" },
+        },
+      },
+    };
+    const conflictRes = evaluateScbHttpRequest(
+      {
+        scheme: "https",
+        sni: "ai-gateway.vercel.sh",
+        host: "ai-gateway.vercel.sh",
+        method: "POST",
+        rawPath: "/v1/chat/completions",
+        rawHeaders: [
+          ["Authorization", `Bearer ${ph}`],
+          ["x-vercel-ai-gateway-team", phHeader],
+        ],
+      },
+      { grants: [grant, phHeaderGrant] },
+      { nowMs: Date.parse("2026-12-20T00:00:00.000Z") },
+    );
+    assert.equal(conflictRes.action, "reject");
+    assert.equal(conflictRes.status, 403);
+    assert.equal(conflictRes.error, "scb_grant_conflict");
+
+    // Overlapping disjoint endpoints in one grant: matching cred_a on Endpoint 0
+    // must NOT trigger or deny via comp_b declared only on Endpoint 1.
+    const phA = "scb_ph_v1_disjointEndpointCredA00001";
+    const phB = "scb_ph_v1_disjointEndpointCredB00002";
+    const disjointGrant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-disjoint-comp",
+      mode: "placeholder",
+      expires_at: "2099-01-01T00:00:00Z",
+      profile: {
+        spec_version: "0.1",
+        id: "disjoint-comp",
+        credentials: [
+          {
+            id: "cred_a",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+          {
+            id: "cred_b",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+          {
+            id: "comp_b",
+            companion: true,
+            placements: [{ kind: "header", name: "x-tenant-b" }],
+          },
+        ],
+        endpoints: [
+          {
+            host: "api.example.test",
+            port: 443,
+            credentials: ["cred_a"],
+            rules: [{ action: "allow", methods: ["GET"] }],
+          },
+          {
+            host: "*.example.test",
+            port: 443,
+            credentials: ["cred_b", "comp_b"],
+            rules: [{ action: "allow", methods: ["POST"] }],
+          },
+        ],
+      },
+      bindings: {
+        cred_a: {
+          placeholder: phA,
+          secret: { kind: "inline", value: "secret-a" },
+        },
+        cred_b: {
+          placeholder: phB,
+          secret: { kind: "inline", value: "secret-b" },
+        },
+        comp_b: {
+          secret: { kind: "inline", value: "tenant-b" },
+        },
+      },
+    };
+    const resA = evaluateScbHttpRequest(
+      {
+        scheme: "https",
+        sni: "api.example.test",
+        host: "api.example.test",
+        method: "GET",
+        rawPath: "/v1",
+        rawHeaders: [["Authorization", `Bearer ${phA}`]],
+      },
+      { grants: [disjointGrant] },
+      { nowMs: Date.parse("2026-12-20T00:00:00.000Z") },
+    );
+    assert.equal(resA.action, "forward");
+    if (resA.action === "forward") {
+      assert.equal(getHeaderMap(resA.headers).get("authorization"), "Bearer secret-a");
+      assert.equal(getHeaderMap(resA.headers).has("x-tenant-b"), false);
+    }
+  });
 });
 
 describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => {

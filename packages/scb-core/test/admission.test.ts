@@ -35,6 +35,7 @@ type JsonSchema = {
   maximum?: number;
   minItems?: number;
   items?: JsonSchema;
+  contains?: JsonSchema;
   required?: string[];
   properties?: Record<string, JsonSchema>;
   patternProperties?: Record<string, JsonSchema>;
@@ -141,6 +142,12 @@ function validateAgainstSchema(
       for (const item of value) {
         if (!validateAgainstSchema(item, schema.items, rootSchema)) return false;
       }
+    }
+    if (schema.contains) {
+      const anyMatch = value.some((item) =>
+        validateAgainstSchema(item, schema.contains!, rootSchema),
+      );
+      if (!anyMatch) return false;
     }
   }
 
@@ -270,13 +277,13 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
     });
   }
 
-  it("validates all 21 wire conformance fixtures (SCB-01..SCB-21) against JSON Schemas", () => {
+  it("validates all 22 wire conformance fixtures (SCB-01..SCB-22) against JSON Schemas", () => {
     const baseMs = Date.parse("2026-12-09T00:00:00Z");
     const files = fs
       .readdirSync(CONFORMANCE_DIR)
       .filter((f) => /^SCB-\d{2}\.json$/.test(f))
       .sort();
-    assert.equal(files.length, 21);
+    assert.equal(files.length, 22);
 
     for (const file of files) {
       const fixture = JSON.parse(
@@ -718,5 +725,185 @@ describe("SCB v0.1 canonical JSON Schemas and admission conformance corpus", () 
       },
     };
     assert.equal(validateScbGrant(dotPathTemplate).ok, false);
+  });
+
+  it("validates scb.companion credentials and rejects invalid companion configurations", () => {
+    const validCompanion = {
+      spec_version: "0.1",
+      grant_id: "gr-comp-ok",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "vercel-gateway",
+        credentials: [
+          {
+            id: "token",
+            env: ["VERCEL_TOKEN"],
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+          {
+            id: "team_header",
+            companion: true,
+            placements: [{ kind: "header", name: "x-vercel-ai-gateway-team" }],
+          },
+        ],
+        endpoints: [
+          { host: "api.vercel.com", port: 443, credentials: ["token"] },
+          {
+            host: "ai-gateway.vercel.sh",
+            port: 443,
+            credentials: ["token", "team_header"],
+          },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "real-token" },
+        },
+        team_header: {
+          secret: { kind: "inline", value: "team_123" },
+        },
+      },
+    };
+    const okRes = validateScbGrant(validCompanion);
+    assert.equal(okRes.ok, true);
+    if (okRes.ok) {
+      assert.deepEqual(okRes.required_capabilities, ["scb.core", "scb.companion"]);
+    }
+
+    // Companion with env fails.
+    const withEnv = structuredClone(validCompanion);
+    (withEnv.profile.credentials[1] as Record<string, unknown>).env = ["TEAM_ID"];
+    assert.equal(validateScbGrant(withEnv).ok, false);
+
+    // Companion with placeholder in binding fails.
+    const withPh = structuredClone(validCompanion);
+    (withPh.bindings.team_header as Record<string, unknown>).placeholder =
+      "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb";
+    assert.equal(validateScbGrant(withPh).ok, false);
+
+    // Companion with non-header placement fails.
+    const withAuth = structuredClone(validCompanion);
+    withAuth.profile.credentials[1]!.placements = [
+      { kind: "authorization", scheme: "bearer" } as never,
+    ];
+    assert.equal(validateScbGrant(withAuth).ok, false);
+
+    // Companion alone on an endpoint with no triggering placeholder credential fails.
+    const aloneOnEndpoint = structuredClone(validCompanion);
+    aloneOnEndpoint.profile.endpoints[1]!.credentials = ["team_header"];
+    assert.equal(validateScbGrant(aloneOnEndpoint).ok, false);
+
+    // Companion in mode: "inject" fails.
+    const inInject = structuredClone(validCompanion);
+    inInject.mode = "inject";
+    delete (inInject.bindings.token as Record<string, unknown>).placeholder;
+    assert.equal(validateScbGrant(inInject).ok, false);
+
+    // Two companion credentials targeting the same header name on overlapping hosts fail with scb_grant_conflict.
+    const dupHeader = structuredClone(validCompanion);
+    dupHeader.profile.credentials.push({
+      id: "team_header_2",
+      companion: true,
+      placements: [{ kind: "header", name: "X-Vercel-AI-Gateway-Team" }],
+    });
+    dupHeader.profile.endpoints[1]!.credentials = [
+      "token",
+      "team_header",
+      "team_header_2",
+    ];
+    (dupHeader.bindings as Record<string, unknown>).team_header_2 = {
+      secret: { kind: "inline", value: "team_456" },
+    };
+    const dupRes = validateScbGrant(dupHeader);
+    assert.equal(dupRes.ok, false);
+    if (!dupRes.ok) {
+      assert.equal(dupRes.error, "scb_grant_conflict");
+    }
+
+    // Companion bound on an endpoint whose only non-companion credential is optional and unbound fails.
+    const unboundTrigger = structuredClone(validCompanion);
+    (unboundTrigger.profile.credentials[0] as Record<string, unknown>).required = false;
+    delete (unboundTrigger.bindings as Record<string, unknown>).token;
+    assert.equal(validateScbGrant(unboundTrigger).ok, false);
+
+    // Companion colliding with a placeholder header on an overlapping endpoint of the same grant fails.
+    const overlappingPhCollision = {
+      spec_version: "0.1",
+      grant_id: "gr-overlap-ph-comp",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "overlap-ph-comp",
+        credentials: [
+          {
+            id: "tok",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+          {
+            id: "comp",
+            companion: true,
+            placements: [{ kind: "header", name: "x-tenant" }],
+          },
+          {
+            id: "hdr",
+            placements: [{ kind: "header", name: "X-Tenant" }],
+          },
+        ],
+        endpoints: [
+          { host: "api.example.test", port: 443, credentials: ["tok", "comp"] },
+          { host: "*.example.test", port: 443, credentials: ["hdr"] },
+        ],
+      },
+      bindings: {
+        tok: {
+          placeholder: "scb_ph_v1_aaaaaaaaaaaaaaaaaaaaaa",
+          secret: { kind: "inline", value: "real-tok" },
+        },
+        comp: { secret: { kind: "inline", value: "tenant-comp" } },
+        hdr: {
+          placeholder: "scb_ph_v1_bbbbbbbbbbbbbbbbbbbbbb",
+          secret: { kind: "inline", value: "real-hdr" },
+        },
+      },
+    };
+    const overlapRes = validateScbGrant(overlappingPhCollision);
+    assert.equal(overlapRes.ok, false);
+    if (!overlapRes.ok) {
+      assert.equal(overlapRes.error, "scb_grant_conflict");
+    }
+
+    // Non-companion placeholder-mode grant omitting placeholder still fails resolved-grant.schema.json.
+    const missingPhNonCompanion = {
+      spec_version: "0.1",
+      grant_id: "gr-no-ph",
+      expires_at: "2099-01-01T00:00:00Z",
+      mode: "placeholder",
+      profile: {
+        spec_version: "0.1",
+        id: "no-ph",
+        credentials: [
+          {
+            id: "tok",
+            placements: [{ kind: "authorization", scheme: "bearer" }],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        tok: { secret: { kind: "inline", value: "real-tok" } },
+      },
+    };
+    assert.equal(
+      validateAgainstSchema(
+        missingPhNonCompanion,
+        RESOLVED_GRANT_SCHEMA,
+        RESOLVED_GRANT_SCHEMA,
+      ),
+      false,
+    );
   });
 });

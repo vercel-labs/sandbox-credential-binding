@@ -49,10 +49,27 @@
     }
   },
   "else": {
-    "properties": {
-      "bindings": {
-        "additionalProperties": {
-          "required": ["placeholder"]
+    "if": {
+      "properties": {
+        "profile": {
+          "properties": {
+            "credentials": {
+              "contains": {
+                "properties": { "companion": { "const": true } },
+                "required": ["companion"]
+              }
+            }
+          }
+        }
+      }
+    },
+    "then": {},
+    "else": {
+      "properties": {
+        "bindings": {
+          "additionalProperties": {
+            "required": ["placeholder"]
+          }
         }
       }
     }

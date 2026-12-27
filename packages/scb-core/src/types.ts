@@ -4,6 +4,7 @@ export type ScbCapability =
   | "scb.core"
   | "scb.l7_rules"
   | "scb.inject"
+  | "scb.companion"
   | "scb.basic_username"
   | "scb.query"
   | "scb.path_template"
@@ -83,6 +84,13 @@ export type ScbCredentialDeclaration = {
   files?: ScbFileTemplate[];
   placements: ScbPlacement[];
   required?: boolean;
+  /**
+   * When `true` on a `mode: "placeholder"` grant, this credential carries no
+   * guest placeholder and attaches its declared `header` placement only on
+   * requests where another placeholder credential in the same grant matched
+   * (e.g. `x-vercel-ai-gateway-team`, `OpenAI-Organization`, `Stripe-Account`).
+   */
+  companion?: boolean;
   [extension: `x-${string}`]: unknown;
 };
 

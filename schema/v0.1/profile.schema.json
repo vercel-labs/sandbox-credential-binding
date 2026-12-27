@@ -224,6 +224,10 @@
         "required": {
           "type": "boolean",
           "default": true
+        },
+        "companion": {
+          "type": "boolean",
+          "default": false
         }
       },
       "patternProperties": { "^x-": {} },

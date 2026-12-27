@@ -192,8 +192,8 @@ const deliverables = [
   },
   {
     num: "04",
-    name: "21 Test Vectors",
-    note: "Declarative JSON suite (SCB-01..21) split into scb.core + 6 capabilities.",
+    name: "22 Test Vectors",
+    note: "Declarative JSON suite (SCB-01..22) split into scb.core + 7 capabilities.",
   },
 ];
 

@@ -1399,9 +1399,10 @@ and the exact upstream-observed request:
 A proxy claiming conformance to `scb.core` MUST pass `SCB-01` through `SCB-14`.
 A proxy advertising any optional capability MUST pass every positive-path
 vector tagged with that capability. In the `v0.1` fixture pack, `SCB-01`
-through `SCB-19` test end-to-end wire behavior, while `SCB-20.json` and
-`SCB-21.json` are fail-closed admission stubs asserting `scb_unsupported` until
-positive-path fixtures accompany their first reference implementations.
+through `SCB-19` and `SCB-22` test end-to-end wire behavior, while
+`SCB-20.json` and `SCB-21.json` are fail-closed admission stubs asserting
+`scb_unsupported` until positive-path fixtures accompany their first reference
+implementations.
 
 | ID       | Capability           | Test Objective                                                                                             | Expected Result                                                                                                                                      |
 | -------- | -------------------- | ---------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |

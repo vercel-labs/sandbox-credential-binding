@@ -254,10 +254,24 @@ const vectors: Vector[] = [
     outcome: "Returns scb_unsupported with missing_capabilities: ['scb.aws_sigv4'].",
     note: "Current v0.1 JSON fixture tests fail-closed admission only; positive-path SigV4 re-signing steps are planned for proxies implementing scb.aws_sigv4.",
   },
+  {
+    id: "SCB-22",
+    capability: "scb.companion",
+    requiredCapabilities: ["scb.core", "scb.companion"],
+    title: "Conditional companion headers",
+    status: "200 OK · spoof overwrite",
+    kind: "mixed",
+    specRef: "§4.2.2 · §6.5",
+    verifies:
+      "companion: true header attaches only when a placeholder in the same grant matches on that endpoint, overwrites spoofed guest headers, and leaves unauthenticated requests untouched",
+    outcome:
+      "Matched AI Gateway request gets real token + bound x-vercel-ai-gateway-team; unauthenticated and non-companion requests receive no companion header.",
+  },
 ];
 
 const specRefAnchors: Record<string, string> = {
   "§4.2.2": "#422-credential-declaration",
+  "§4.2.2 · §6.5": "#step-3b--evaluate-companion-headers-scbcompanion",
   "§4.3.1": "#431-authorization",
   "§4.3.2": "#432-authorization_basic_password",
   "§4.3.3": "#433-header",
@@ -280,6 +294,7 @@ const capabilities = [
   "scb.core",
   "scb.l7_rules",
   "scb.inject",
+  "scb.companion",
   "scb.basic_username",
   "scb.query",
   "scb.path_template",

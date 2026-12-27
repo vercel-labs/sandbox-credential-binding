@@ -54,6 +54,12 @@ const optionalCapabilities = [
     title: "Spec §6.5 Step 4 — Unconditional header injection without placeholder",
   },
   {
+    name: "companion",
+    href: "/docs/spec-v0.1#step-3b--evaluate-companion-headers-scbcompanion",
+    title:
+      "Spec §6.5 Step 3b — Conditional companion headers attached on matched placeholder requests",
+  },
+  {
     name: "basic_username",
     href: "/docs/spec-v0.1#434-authorization_basic_username",
     title: "Spec §4.3.4 — HTTP Basic username substitution (e.g. Stripe)",
@@ -140,7 +146,7 @@ const guideRows = [
     index: "06",
     title: "Conformance",
     href: "/docs/conformance",
-    detail: "Interactive explorer for SCB-01..21, fixture schema, and the harness contract.",
+    detail: "Interactive explorer for SCB-01..22, fixture schema, and the harness contract.",
   },
   {
     index: "07",
@@ -192,7 +198,7 @@ const HomePage = async () => {
               href={path("/docs/conformance")}
               prefetch={true}
             >
-              21 conformance vectors
+              22 conformance vectors
             </Link>
           </div>
         </div>
@@ -240,7 +246,7 @@ const HomePage = async () => {
                 Conformance Suite
               </div>
               <div className="mt-1 flex items-baseline justify-between gap-2">
-                <span className="text-sm font-semibold text-gray-1000">SCB-01..21</span>
+                <span className="text-sm font-semibold text-gray-1000">SCB-01..22</span>
                 <ArrowUpRight className="size-3 text-gray-900 opacity-0 transition-opacity group-hover:opacity-100" />
               </div>
               <div className="mt-0.5 text-[11px] text-gray-900">Declarative JSON fixtures</div>

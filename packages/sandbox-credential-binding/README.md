@@ -7,7 +7,7 @@ Zero-dependency TypeScript implementation of **Sandbox Credential Binding (SCB) 
 - **Vercel Sandbox RFC 0002 `forwardURL` compiler & `ScbSessionBinder`** (`sandbox-credential-binding/vercel-sandbox`)
 - **Session-scoped OIDC egress proxy & pluggable L7 policy hook** (`sandbox-credential-binding/vercel-sandbox/proxy`)
 
-See the [SCB v0.1 Specification](https://sandbox-credential-binding.labs.vercel.dev) and [repository](https://github.com/vercel-labs/sandbox-credential-binding) for full protocol and conformance details (`SCB-01`–`SCB-21`).
+See the [SCB v0.1 Specification](https://sandbox-credential-binding.labs.vercel.dev) and [repository](https://github.com/vercel-labs/sandbox-credential-binding) for full protocol and conformance details (`SCB-01`–`SCB-22`).
 
 ## Installation
 
@@ -41,11 +41,11 @@ Secret-free `forwardURL` policy compiler and `ScbSessionBinder` implementation f
 
 ### `sandbox-credential-binding/vercel-sandbox/proxy` (Egress Proxy)
 
-Zero-dependency OIDC-authenticated egress proxy enforcing `SCB-01`–`SCB-19`:
+Zero-dependency OIDC-authenticated egress proxy enforcing `SCB-01`–`SCB-19` and `SCB-22` (`scb.companion`):
 
-- `createVercelSandboxNodeHandler(options)` — primary full-conformance `IncomingMessage` / `ServerResponse` handler (raw `req.rawHeaders`, raw `Vercel-Forwarded-Path`, DNS-pinned SSRF protection)
-- `createVercelSandboxFetchHandler(options)` — opt-in Web Fetch `(Request) => Promise<Response>` handler
-- `createSandboxOidcVerifier(options)` — zero-dependency RS256 JWKS verifier for `Vercel-Sandbox-Oidc-Token`
+- `createVercelSandboxNodeHandler(options)` — primary full-conformance `IncomingMessage` / `ServerResponse` handler (raw `req.rawHeaders`, raw `Vercel-Forwarded-Path`, DNS-pinned SSRF protection, optional `tenantMode: "grant-store"` for multi-tenant customer teams, and secret-free `onRequestComplete` telemetry)
+- `createVercelSandboxFetchHandler(options)` — opt-in Web Fetch `(Request) => Promise<Response>` handler (supports the same `tenantMode`, `authorizeMatchedRequest`, and `onRequestComplete` options)
+- `createSandboxOidcVerifier(options)` — zero-dependency RS256 JWKS verifier for `Vercel-Sandbox-Oidc-Token` with bounded LRU JWKS caching (`maxJwksCacheEntries`)
 - `createInMemorySessionGrantStore()` — in-memory `ScbMutableSessionGrantStore` enforcing §7.2/§7.3 invariants and permanent tombstones
 - `sealSessionState`, `openSessionState`, `formatSessionKey` — AES-256-GCM AAD-bound session sealing for external KV/Redis stores
 - `createNodeHttpsUpstreamTransport`, `isBlockedUpstreamIp`, `UpstreamSsrfBlockedError`

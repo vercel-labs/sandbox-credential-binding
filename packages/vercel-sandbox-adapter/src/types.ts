@@ -137,7 +137,7 @@ export type ForwardLowerOptions = {
   /**
    * Capabilities advertised by the SCB proxy.
    * Defaults to `DEFAULT_EVALUATOR_CAPABILITIES` (`scb.core`, `scb.l7_rules`,
-   * `scb.inject`, `scb.basic_username`, `scb.query`).
+   * `scb.inject`, `scb.companion`, `scb.basic_username`, `scb.query`).
    */
   capabilities?: readonly ScbCapability[];
   /**

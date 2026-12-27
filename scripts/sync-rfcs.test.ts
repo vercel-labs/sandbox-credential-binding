@@ -40,7 +40,7 @@ describe("sync-rfcs", () => {
       [
         "## 1. Checking `SCB-02` in headings",
         "See [`packages/vercel-sandbox-adapter/`](../packages/vercel-sandbox-adapter/) and [RFC 0001](./0001-vercel-sandbox-lowering.md#sec).",
-        "Conformance vectors `SCB-02` and `SCB-16` link, while already-linked [`SCB-10`](/docs/conformance#SCB-10) stays single-linked.",
+        "Conformance vectors `SCB-02`, `SCB-16`, and `SCB-22` link, while already-linked [`SCB-10`](/docs/conformance#SCB-10) stays single-linked.",
         "Raw {foo} and <Tag> vs `{kept}` and ``{also_kept}``.",
         "```ts",
         "const x: Record<string, unknown> = { a: 1 };",
@@ -56,7 +56,7 @@ describe("sync-rfcs", () => {
     assert.match(out, /\[RFC 0001\]\(\/docs\/rfcs\/0001-vercel-sandbox-lowering#sec\)/);
     assert.match(
       out,
-      /\[`SCB-02`\]\(\/docs\/conformance#SCB-02\) and \[`SCB-16`\]\(\/docs\/conformance#SCB-16\)/,
+      /\[`SCB-02`\]\(\/docs\/conformance#SCB-02\), \[`SCB-16`\]\(\/docs\/conformance#SCB-16\), and \[`SCB-22`\]\(\/docs\/conformance#SCB-22\)/,
     );
     assert.match(out, /already-linked \[`SCB-10`\]\(\/docs\/conformance#SCB-10\)/);
     assert.match(out, /Raw \\\{foo\\\} and &lt;Tag> vs `\{kept\}` and ``\{also_kept\}``\./);

@@ -129,11 +129,11 @@ function escapePlainMdxText(text: string): string {
     .replace(/\}/g, "\\}");
 }
 
-const CONFORMANCE_ID_RE = /^`(SCB-(?:0[1-9]|1[0-9]|2[01]))`$/;
+const CONFORMANCE_ID_RE = /^`(SCB-(?:0[1-9]|1[0-9]|2[0-2]))`$/;
 
 /**
  * Transform a non-code line of Markdown so links point to site/GitHub URLs,
- * standalone conformance IDs (`SCB-01`–`SCB-21`) link to `/docs/conformance`,
+ * standalone conformance IDs (`SCB-01`–`SCB-22`) link to `/docs/conformance`,
  * and bare JSX-like angle brackets or braces outside inline code cannot break MDX.
  */
 export function transformMarkdownLine(line: string): string {

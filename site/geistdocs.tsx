@@ -66,7 +66,7 @@ export const agent = {
     {
       label: "Conformance",
       href: "/docs/conformance",
-      description: "Executable test vectors SCB-01 through SCB-21",
+      description: "Executable test vectors SCB-01 through SCB-22",
     },
     {
       label: "RFCs",

@@ -187,6 +187,7 @@ capability identifiers it implements.
 | `scb.core`            | Mandatory | `mode: "placeholder"`; placements `authorization`, `authorization_basic_password`, and `header`; selective TLS interception on bound HTTPS endpoints; SNI/`Host` verification; duplicate-slot rejection; cross-host, wrong-slot, plaintext, and expired placeholder rejection on all inspected requests; no default request-body scanning; `expires_at` cutoff and in-place grant refresh; secret-safe diagnostics; fail-closed `unsupported` reporting. |
 | `scb.l7_rules`        | Optional  | Endpoint `rules` restricting credential authorization by HTTP method and canonicalized path glob, with explicit `deny`-before-`allow` precedence (§6.4).                                                                                                                                                                                                                                                                                                 |
 | `scb.inject`          | Optional  | `mode: "inject"`, enabling unconditional setting of a single unambiguous header or query slot on matching endpoints without requiring a guest placeholder (§6.5 Step 4).                                                                                                                                                                                                                                                                                 |
+| `scb.companion`       | Optional  | `companion: true` header credentials on `mode: "placeholder"` grants, attaching a bound routing/tenant header (such as `x-vercel-ai-gateway-team` or `OpenAI-Organization`) only when a placeholder credential in the same grant matches the request (§4.2.2, §6.5 Step 3b).                                                                                                                                                                             |
 | `scb.basic_username`  | Optional  | `authorization_basic_username` placement for APIs that transmit tokens in the Basic authentication username field (§4.3.4).                                                                                                                                                                                                                                                                                                                              |
 | `scb.query`           | Optional  | `query` URL parameter matching and RFC 3986 percent-encoded substitution (§4.3.5).                                                                                                                                                                                                                                                                                                                                                                       |
 | `scb.path_template`   | Optional  | `path_template` URL `{credential}` path-segment matching and substitution (§4.3.6).                                                                                                                                                                                                                                                                                                                                                                      |
@@ -419,6 +420,15 @@ Each object in `profile.credentials` defines one logical secret:
   same credential MUST be rejected.
 - **`required`** _(boolean, OPTIONAL)_: Defaults to `true`. If `false`, a Grant
   MAY omit a binding for this credential `id`.
+- **`companion`** _(boolean, OPTIONAL, `scb.companion`)_: Defaults to `false`.
+  When `true` in a `mode: "placeholder"` grant, this credential carries no
+  guest placeholder (MUST NOT declare `env`, `files`, `placeholder_prefix`, or
+  `bindings[id].placeholder`), MUST declare exactly one `header` placement, and
+  MUST share every authorizing endpoint with at least one non-companion
+  placeholder credential. On matching HTTPS requests where a placeholder
+  credential from the same grant matched, the proxy attaches the companion
+  header (overwriting any guest-supplied value for that header); on
+  unauthenticated requests, the companion header is not attached.
 
 #### 4.2.3 Endpoint Declaration
 
@@ -622,8 +632,10 @@ lifetime.
 #### 4.4.2 Binding Entry
 
 - **`placeholder`** _(string, OPTIONAL in Authoring Grant, REQUIRED in Resolved
-  Proxy Grant when `mode == "placeholder"`)_: Must satisfy §5.1. MUST be
-  omitted when `mode == "inject"`. When a reusable Credential Profile carrying
+  Proxy Grant when `mode == "placeholder"` for non-companion credentials)_: Must
+  satisfy §5.1. MUST be omitted when `mode == "inject"` or when the credential
+  declares `companion: true` (`scb.companion`). When a reusable Credential
+  Profile carrying
   `credentials[].env[]` or `credentials[].files[]` is attached to a
   `mode: "inject"` grant, runtimes and proxies MUST ignore those guest
   placeholder declarations rather than rejecting the profile.
@@ -717,6 +729,8 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
 2. Compute `required_caps`, the required capability set of `G`:
    - Start with `{"scb.core"}`.
    - If `G.mode == "inject"`, add `"scb.inject"`.
+   - If any credential in `G.profile.credentials` has `companion == true`, add
+     `"scb.companion"`.
    - If any endpoint in `G.profile.endpoints` has a non-empty `rules` array,
      add `"scb.l7_rules"`.
    - For every placement `P` across `G.profile.credentials`:
@@ -736,12 +750,16 @@ To _admit a Resolved Proxy Grant_ `G` into sandbox proxy state `S`:
      rejected; for `authorization_basic_username`, `:` (`0x3A`) MUST also be
      rejected per §4.3.4; for `authorization` and `header`, control bytes and
      non-ASCII bytes MUST be rejected).
-   - If `G.mode == "placeholder"`, verify `B.placeholder` is present, matches
+   - If `G.mode == "placeholder"` and the credential does not declare
+     `companion: true`, verify `B.placeholder` is present, matches
      `placeholder-value` (using `credential.placeholder_prefix` or the default
      `"scb_ph_v1_"`), is not permanently `Tombstoned` in `S.known_placeholders`,
      and is not already active under a _different_ `grant_id` in `S` (returning
      `scb_grant_conflict` on duplicate `grant_id` within a batch, duplicate or
-     tombstoned `placeholder`, or colliding guest `env[]` / `files[].path`).
+     tombstoned `placeholder`, or colliding guest `env[]` / `files[].path`). If
+     `credential.companion == true`, verify `B.placeholder` is omitted and that
+     every endpoint authorizing a bound companion credential also authorizes at
+     least one bound non-companion placeholder credential.
 5. If `G.mode == "inject"`:
    - Verify that every credential in `G.profile.credentials` has exactly one
      placement and that its `kind` is one of `authorization`, `header`, or
@@ -986,6 +1004,28 @@ Forbidden` (`scb_endpoint_denied`).
 > request carrying both a valid placeholder for Host A and a stolen placeholder
 > for Host B in another header is still rejected `403` before any substitution
 > occurs.
+
+#### Step 3b — Evaluate Companion Headers (`scb.companion`)
+
+If `scheme == "https"` and at least one grant in `S` matched via a placeholder
+credential in Step 3, inspect every `companion == true` credential on those
+matched `mode == "placeholder"` grants whose endpoint `E` matches
+`(req_host, req_port)` and authorizes that companion credential:
+
+1. If `scb.companion` is not supported, reject with `403`.
+2. Evaluate any `E.rules` against `(req.method, canonical_path)`; if `denied`,
+   reject with `403` (`scb_endpoint_denied`).
+3. Schedule setting the companion credential's declared `header` placement to
+   `<prefix><value>` in Step 5 (overwriting any single guest-supplied header of
+   the same name so guests cannot spoof bound tenant or billing headers;
+   duplicate guest headers are already rejected with `400 scb_duplicate_slot`
+   in Step 2). If any request `Connection` header nominates the companion
+   header name as a hop-by-hop token (RFC 9110 §7.6.1), reject with `400`
+   (`scb_duplicate_slot`) so downstream hop-by-hop scrubbing cannot strip an
+   enforced companion header while leaving substituted authentication intact.
+   If two matched grants or an `inject` grant target the same header slot with
+   different bindings on the same request, reject with `403`
+   (`scb_grant_conflict`).
 
 #### Step 4 — Evaluate Inject Grants
 
@@ -1319,33 +1359,35 @@ and the exact upstream-observed request:
 A proxy claiming conformance to `scb.core` MUST pass `SCB-01` through `SCB-14`.
 A proxy advertising any optional capability MUST pass every positive-path
 vector tagged with that capability. In the `v0.1` fixture pack, `SCB-01`
-through `SCB-19` test end-to-end wire behavior, while `SCB-20.json` and
-`SCB-21.json` are fail-closed admission stubs asserting `scb_unsupported` until
-positive-path fixtures accompany their first reference implementations.
+through `SCB-19` and `SCB-22` test end-to-end wire behavior, while
+`SCB-20.json` and `SCB-21.json` are fail-closed admission stubs asserting
+`scb_unsupported` until positive-path fixtures accompany their first reference
+implementations.
 
-| ID       | Capability           | Test Objective                                                                                             | Expected Result                                                                                                                                                     |
-| -------- | -------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `SCB-01` | `scb.core`           | `authorization(bearer)` substitution (case-insensitive `bearer`/`Bearer` scheme preservation)              | Upstream receives real secret; scheme casing preserved.                                                                                                             |
-| `SCB-02` | `scb.core`           | `authorization_basic_password` decode/re-encode preserving username and secrets containing `:`             | Upstream receives `Basic base64(user + ":" + secret)`.                                                                                                              |
-| `SCB-03` | `scb.core`           | `header` placement with case-insensitive header name and optional `prefix`                                 | Upstream receives `<prefix><secret>`.                                                                                                                               |
-| `SCB-04` | `scb.core`           | Cross-host confused-deputy probe (placeholder for Host A sent in `Authorization` to inspected Host B)      | Proxy returns `403` (`scb_placeholder_misbound`); Host B receives no request.                                                                                       |
-| `SCB-05` | `scb.core`           | Wrong placement slot (bearer-only placeholder sent in `X-API-Key` on bound Host A)                         | Proxy returns `403` (`scb_placeholder_misbound`); secret never emitted.                                                                                             |
-| `SCB-06` | `scb.core`           | Plaintext HTTP refusal (known placeholder sent over `http://` to bound host)                               | Proxy returns `403` (`scb_plaintext_refused`); secret never emitted.                                                                                                |
-| `SCB-07` | `scb.core`           | TLS SNI vs. HTTP `Host` mismatch (domain fronting)                                                         | Proxy returns `403` (`scb_authority_mismatch`; `421` also permitted in §6.2); no substitution.                                                                      |
-| `SCB-08` | `scb.core`           | TTL expiry mid-connection (HTTP/1.1 keep-alive: request 1 before `expires_at`, request 2 after)            | Request 1 succeeds (`200`); request 2 on same TCP socket fails `403` (`scb_grant_expired`).                                                                         |
-| `SCB-09` | `scb.core`           | Explicit revocation, tombstone retention, and revoked-placeholder reuse rejection                          | Request after `revoke_grant` fails `403` (`{"error": "scb_grant_revoked"}`); bound keep-alive retired; reusing tombstoned placeholder fails `scb_grant_conflict`.   |
-| `SCB-10` | `scb.core`           | In-place secret rotation, TTL extension, and refresh-widening rejection (`grant_id` + same `placeholder`)  | Subsequent request with original placeholder forwards new secret without guest env change; widening refresh fails `scb_grant_conflict` leaving active grant intact. |
-| `SCB-11` | `scb.core`           | LLM JSON body quoting placeholder prefix or full placeholder on allowed inference host                     | Request succeeds (`200`) with body forwarded intact; proxy MUST NOT 403 on body content.                                                                            |
-| `SCB-12` | `scb.core`           | Duplicate inspected auth header smuggling (two `Authorization` headers)                                    | Proxy returns `400` (`scb_duplicate_slot`); upstream receives no request.                                                                                           |
-| `SCB-13` | `scb.core`           | Fail-closed unsupported capability & unresolved `ref` rejection at admission                               | Proxy rejects unsupported placement (`scb_unsupported`) and rejects `secret.kind == "ref"` (`scb_invalid_grant`).                                                   |
-| `SCB-14` | `scb.core`           | Custom profile `placeholder_prefix` (`sk_test_scb_...`) + multi-grant dispatch on same host                | Each placeholder dispatches only to its own grant's secret and endpoints.                                                                                           |
-| `SCB-15` | `scb.l7_rules`       | Method/path allow, explicit `deny` precedence, and unauthenticated passthrough orthogonality               | Placeholder on denied path returns `403` (`scb_endpoint_denied`); unauthenticated request on same host obeys outer network policy without SCB `403`.                |
-| `SCB-16` | `scb.l7_rules`       | Path canonicalization (`/v1/ok/../../admin`, `%2e%2e`, `%2f`, backslash) + canonicalized outbound path     | Traversal normalized and denied (`403`); `%2f`/backslash rejected (`400` `scb_malformed_path`); `/v1/a/../ok`, `/v1//ok`, `/v1/%6fk` forward `/v1/ok`.              |
-| `SCB-17` | `scb.inject`         | Unconditional `mode: "inject"` header set + conflict rejection                                             | Matching request receives injected secret without guest placeholder; overlapping ambiguous `inject` grants rejected.                                                |
-| `SCB-18` | `scb.basic_username` | `authorization_basic_username` substitution preserving empty or non-empty password                         | Upstream receives `Basic base64(secret + ":" + pass)`.                                                                                                              |
-| `SCB-19` | `scb.query`          | `query` parameter substitution with RFC 3986 encoding of `&`/`=`/`+` in secret + duplicate param rejection | Single param substituted safely without smuggling; duplicate param rejected `400` (`scb_duplicate_slot`).                                                           |
-| `SCB-20` | `scb.path_template`  | `path_template` `{credential}` admission stub (`v0.1`; positive-path vector pending)                       | Proxies without `scb.path_template` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                                       |
-| `SCB-21` | `scb.aws_sigv4`      | AWS SigV4 admission stub (`v0.1`; positive-path vector pending)                                            | Proxies without `scb.aws_sigv4` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                                           |
+| ID       | Capability           | Test Objective                                                                                             | Expected Result                                                                                                                                                                     |
+| -------- | -------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `SCB-01` | `scb.core`           | `authorization(bearer)` substitution (case-insensitive `bearer`/`Bearer` scheme preservation)              | Upstream receives real secret; scheme casing preserved.                                                                                                                             |
+| `SCB-02` | `scb.core`           | `authorization_basic_password` decode/re-encode preserving username and secrets containing `:`             | Upstream receives `Basic base64(user + ":" + secret)`.                                                                                                                              |
+| `SCB-03` | `scb.core`           | `header` placement with case-insensitive header name and optional `prefix`                                 | Upstream receives `<prefix><secret>`.                                                                                                                                               |
+| `SCB-04` | `scb.core`           | Cross-host confused-deputy probe (placeholder for Host A sent in `Authorization` to inspected Host B)      | Proxy returns `403` (`scb_placeholder_misbound`); Host B receives no request.                                                                                                       |
+| `SCB-05` | `scb.core`           | Wrong placement slot (bearer-only placeholder sent in `X-API-Key` on bound Host A)                         | Proxy returns `403` (`scb_placeholder_misbound`); secret never emitted.                                                                                                             |
+| `SCB-06` | `scb.core`           | Plaintext HTTP refusal (known placeholder sent over `http://` to bound host)                               | Proxy returns `403` (`scb_plaintext_refused`); secret never emitted.                                                                                                                |
+| `SCB-07` | `scb.core`           | TLS SNI vs. HTTP `Host` mismatch (domain fronting)                                                         | Proxy returns `403` (`scb_authority_mismatch`; `421` also permitted in §6.2); no substitution.                                                                                      |
+| `SCB-08` | `scb.core`           | TTL expiry mid-connection (HTTP/1.1 keep-alive: request 1 before `expires_at`, request 2 after)            | Request 1 succeeds (`200`); request 2 on same TCP socket fails `403` (`scb_grant_expired`).                                                                                         |
+| `SCB-09` | `scb.core`           | Explicit revocation, tombstone retention, and revoked-placeholder reuse rejection                          | Request after `revoke_grant` fails `403` (`{"error": "scb_grant_revoked"}`); bound keep-alive retired; reusing tombstoned placeholder fails `scb_grant_conflict`.                   |
+| `SCB-10` | `scb.core`           | In-place secret rotation, TTL extension, and refresh-widening rejection (`grant_id` + same `placeholder`)  | Subsequent request with original placeholder forwards new secret without guest env change; widening refresh fails `scb_grant_conflict` leaving active grant intact.                 |
+| `SCB-11` | `scb.core`           | LLM JSON body quoting placeholder prefix or full placeholder on allowed inference host                     | Request succeeds (`200`) with body forwarded intact; proxy MUST NOT 403 on body content.                                                                                            |
+| `SCB-12` | `scb.core`           | Duplicate inspected auth header smuggling (two `Authorization` headers)                                    | Proxy returns `400` (`scb_duplicate_slot`); upstream receives no request.                                                                                                           |
+| `SCB-13` | `scb.core`           | Fail-closed unsupported capability & unresolved `ref` rejection at admission                               | Proxy rejects unsupported placement (`scb_unsupported`) and rejects `secret.kind == "ref"` (`scb_invalid_grant`).                                                                   |
+| `SCB-14` | `scb.core`           | Custom profile `placeholder_prefix` (`sk_test_scb_...`) + multi-grant dispatch on same host                | Each placeholder dispatches only to its own grant's secret and endpoints.                                                                                                           |
+| `SCB-15` | `scb.l7_rules`       | Method/path allow, explicit `deny` precedence, and unauthenticated passthrough orthogonality               | Placeholder on denied path returns `403` (`scb_endpoint_denied`); unauthenticated request on same host obeys outer network policy without SCB `403`.                                |
+| `SCB-16` | `scb.l7_rules`       | Path canonicalization (`/v1/ok/../../admin`, `%2e%2e`, `%2f`, backslash) + canonicalized outbound path     | Traversal normalized and denied (`403`); `%2f`/backslash rejected (`400` `scb_malformed_path`); `/v1/a/../ok`, `/v1//ok`, `/v1/%6fk` forward `/v1/ok`.                              |
+| `SCB-17` | `scb.inject`         | Unconditional `mode: "inject"` header set + conflict rejection                                             | Matching request receives injected secret without guest placeholder; overlapping ambiguous `inject` grants rejected.                                                                |
+| `SCB-18` | `scb.basic_username` | `authorization_basic_username` substitution preserving empty or non-empty password                         | Upstream receives `Basic base64(secret + ":" + pass)`.                                                                                                                              |
+| `SCB-19` | `scb.query`          | `query` parameter substitution with RFC 3986 encoding of `&`/`=`/`+` in secret + duplicate param rejection | Single param substituted safely without smuggling; duplicate param rejected `400` (`scb_duplicate_slot`).                                                                           |
+| `SCB-20` | `scb.path_template`  | `path_template` `{credential}` admission stub (`v0.1`; positive-path vector pending)                       | Proxies without `scb.path_template` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                                                       |
+| `SCB-21` | `scb.aws_sigv4`      | AWS SigV4 admission stub (`v0.1`; positive-path vector pending)                                            | Proxies without `scb.aws_sigv4` fail closed at admission with `scb_unsupported` (`missing_capabilities`).                                                                           |
+| `SCB-22` | `scb.companion`      | Conditional companion header attachment on matched placeholder requests, spoof overwrite, and passthrough  | Matched request to companion-bound host attaches bound header and overwrites spoofed guest value; unauthenticated requests and non-companion endpoints receive no companion header. |
 
 ---
 

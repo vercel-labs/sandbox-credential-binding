@@ -150,63 +150,53 @@ This example uses `header` (`prefix`) with `scb.l7_rules` `allow`/`deny` precede
 
 ---
 
-## 2. OAuth & ambient headers
+## 2. OAuth, companion headers & ambient injection
 
-Combining `placeholder`, `inject`, and live OAuth rotation in SCB v0.1 starts with grant-level `mode`:
+Combining `placeholder`, conditional companion headers (`scb.companion`), `inject`, and live OAuth rotation in SCB v0.1 starts with grant-level `mode`:
 
 - **`mode: "placeholder"` (`scb.core`):** The sandbox carries a placeholder in env/files; the proxy substitutes only when presented in the declared slot.
-- **`mode: "inject"` (`scb.inject`):** Proxy stamps the declared header unconditionally on matching requests—useful for ambient routing headers like `x-vercel-ai-gateway-team` that client SDKs do not send. In `inject` mode, each bound credential must declare **exactly one** placement of kind `authorization`, `header`, or `query`; two `inject` grants overlapping on the same `(host, port)` and **same wire slot** are rejected at admission with `scb_grant_conflict` ([`SCB-17`](/docs/conformance#SCB-17)).
+- **Conditional companion headers (`companion: true`, `scb.companion`):** Inside a `mode: "placeholder"` grant, a credential marked `companion: true` carries no guest placeholder (`env`, `files`, and `bindings[id].placeholder` are omitted) and attaches its bound `header` placement **only when a placeholder credential in the same grant matches on that endpoint**—overwriting any single guest-supplied value so guests cannot spoof tenant or billing headers (`x-vercel-ai-gateway-team`, `OpenAI-Organization`, `Stripe-Account`) while leaving unauthenticated requests untouched ([`SCB-22`](/docs/conformance#SCB-22)).
+- **`mode: "inject"` (`scb.inject`):** Proxy stamps the declared header unconditionally on matching requests—reserved for genuinely ambient host-wide headers or legacy migration where no placeholder credential exists. In `inject` mode, each bound credential must declare **exactly one** placement of kind `authorization`, `header`, or `query`; two `inject` grants overlapping on the same `(host, port)` and **same wire slot** are rejected at admission with `scb_grant_conflict` ([`SCB-17`](/docs/conformance#SCB-17)).
 
-Combining a `placeholder` grant (`Authorization: Bearer`) and an `inject` grant (`x-vercel-ai-gateway-team`) on `ai-gateway.vercel.sh:443` creates no slot conflict:
+Using `scb.companion`, one `mode: "placeholder"` grant binds both `Authorization: Bearer` and the conditional `x-vercel-ai-gateway-team` header on `ai-gateway.vercel.sh:443` while keeping `api.vercel.com:443` free of the companion header:
 
 ```json
 {
   "spec_version": "0.1",
-  "grant_id": "gr-ai-gateway-token",
+  "grant_id": "gr-vercel-ai-gateway",
   "mode": "placeholder",
   "expires_at": "2026-12-08T23:00:00Z",
   "profile": {
     "spec_version": "0.1",
-    "id": "ai-gateway-token",
-    "display_name": "AI Gateway Access Token",
+    "id": "vercel-api-and-ai-gateway",
+    "display_name": "Vercel API + AI Gateway",
     "credentials": [
       {
         "id": "access_token",
-        "env": ["AI_GATEWAY_API_KEY"],
+        "env": ["AI_GATEWAY_API_KEY", "VERCEL_TOKEN"],
         "placements": [{ "kind": "authorization", "scheme": "bearer" }]
+      },
+      {
+        "id": "team_header",
+        "companion": true,
+        "placements": [{ "kind": "header", "name": "x-vercel-ai-gateway-team" }]
       }
     ],
-    "endpoints": [{ "host": "ai-gateway.vercel.sh", "port": 443 }]
+    "endpoints": [
+      { "host": "api.vercel.com", "port": 443, "credentials": ["access_token"] },
+      {
+        "host": "ai-gateway.vercel.sh",
+        "port": 443,
+        "credentials": ["access_token", "team_header"]
+      }
+    ]
   },
   "bindings": {
     "access_token": {
       "placeholder": "scb_ph_v1_4d91a0e8c2b73f6510a2b4c6d8e0f123",
       "secret": { "kind": "inline", "value": "vca_..." }
-    }
-  }
-}
-```
-
-```json
-{
-  "spec_version": "0.1",
-  "grant_id": "gr-ai-gateway-team",
-  "mode": "inject",
-  "expires_at": "2026-12-08T23:00:00Z",
-  "profile": {
-    "spec_version": "0.1",
-    "id": "ai-gateway-team-header",
-    "display_name": "AI Gateway Team Routing Header",
-    "credentials": [
-      {
-        "id": "team_id",
-        "placements": [{ "kind": "header", "name": "x-vercel-ai-gateway-team" }]
-      }
-    ],
-    "endpoints": [{ "host": "ai-gateway.vercel.sh", "port": 443 }]
-  },
-  "bindings": {
-    "team_id": {
+    },
+    "team_header": {
       "secret": { "kind": "inline", "value": "team_..." }
     }
   }

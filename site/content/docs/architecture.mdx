@@ -58,6 +58,7 @@ SCB splits features into a required floor (`scb.core`) and six named capabilitie
 | `scb.core`           | Mandatory floor: `authorization(bearer)`, `authorization_basic_password`, `header`, selective TLS, SNI/`Host` check, confused-deputy rejection, TTL/revocation/rotation (`SCB-01`–`SCB-14`). |
 | `scb.l7_rules`       | Method + RFC 3986 canonicalized segment-glob `allow`/`deny` rules per endpoint (`SCB-15`, `SCB-16`).                                                                                         |
 | `scb.inject`         | Unconditional header injection without requiring a client-supplied placeholder (`SCB-17`).                                                                                                   |
+| `scb.companion`      | Conditional companion header attached only when a placeholder in the same grant matches on that endpoint, overwriting spoofed guest values (`SCB-22`).                                       |
 | `scb.basic_username` | Basic auth username substitution, e.g. Stripe API keys (`SCB-18`).                                                                                                                           |
 | `scb.query`          | RFC 3986-encoded query parameter substitution with duplicate-param rejection (`SCB-19`).                                                                                                     |
 | `scb.path_template`  | `{credential}` path-segment substitution with log redaction (`SCB-20`).                                                                                                                      |
@@ -65,7 +66,7 @@ SCB splits features into a required floor (`scb.core`) and six named capabilitie
 
 If a grant requires a capability the proxy does not advertise, admission MUST fail closed with `scb_unsupported` ([`SCB-13`](/docs/conformance#SCB-13), [`SCB-20`](/docs/conformance#SCB-20), [`SCB-21`](/docs/conformance#SCB-21)).
 
-> **Trade-off on `scb.inject`:** Unconditional `mode: "inject"` grants do not check for a client-supplied placeholder, so any request from the sandbox to the bound host receives the stamped header. Prefer `mode: "placeholder"` (`scb.core`) whenever tools inside the sandbox accept an env var or config file, and reserve `scb.inject` for ambient routing headers or legacy migration.
+> **Trade-off on `scb.inject` vs. `scb.companion`:** Unconditional `mode: "inject"` grants do not check for a client-supplied placeholder, so any request from the sandbox to the bound host receives the stamped header. Prefer `mode: "placeholder"` (`scb.core`) whenever tools accept an env var or config file, use **`scb.companion`** (`companion: true`) when a placeholder credential needs an accompanying tenant/routing header such as `x-vercel-ai-gateway-team` or `OpenAI-Organization` without stamping unauthenticated requests ([`SCB-22`](/docs/conformance#SCB-22)), and reserve `scb.inject` for genuinely ambient host-wide headers or legacy migration.
 
 ## Out-of-boundary threats
 

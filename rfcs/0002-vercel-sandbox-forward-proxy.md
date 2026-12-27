@@ -13,7 +13,7 @@
 
 This RFC specifies the full-conformance integration for Vercel Sandbox built on `forwardURL` and verified sandbox OIDC tokens, designed for production control planes running on standalone Node servers or Vercel Functions while proving the full SCB v0.1 contract. It introduces three cohesive pieces without adding external runtime dependencies:
 
-1. A pure, transport-neutral `scb.core` HTTP request evaluator (`evaluateScbHttpRequest`) and runtime-agnostic `ScbSessionBinder` interface in `@scb/core`, covering `SCB-01` through `SCB-19` (`scb.core`, `scb.l7_rules`, `scb.inject`, `scb.basic_username`, and `scb.query`).
+1. A pure, transport-neutral `scb.core` HTTP request evaluator (`evaluateScbHttpRequest`) and runtime-agnostic `ScbSessionBinder` interface in `@scb/core`, covering `SCB-01` through `SCB-19` and `SCB-22` (`scb.core`, `scb.l7_rules`, `scb.inject`, `scb.companion`, `scb.basic_username`, and `scb.query`).
 2. A secret-free `forwardURL` policy compiler (`lowerScbGrantsToForwardPolicy`) and `ScbSessionBinder` implementation (`createForwardedScbBinder`) in `@scb/vercel-sandbox-adapter`. (Static Tier 1 `NetworkPolicy` lowering from [RFC 0001](./0001-vercel-sandbox-lowering.md) and the hybrid `compileVercelSandboxPolicy` router were subsequently withdrawn so development and production run exclusively on full-conformance `scb.core` substrates.)
 3. A session-scoped HTTP proxy handler (`@scb/vercel-sandbox-adapter/proxy`) that verifies `Vercel-Sandbox-Oidc-Token` using Node 24 built-in `node:crypto` and `fetch`, keys active grants strictly by `(teamId, projectId, sessionId)` from `claims.sandbox_id`, provides both a full-conformance Node `IncomingMessage`/`ServerResponse` handler and an opt-in Web Fetch `(Request) => Promise<Response>` adapter, and ships AES-256-GCM session-state sealing helpers for serverless KV/Redis backing stores.
 
@@ -158,17 +158,18 @@ const prepared = await binder.prepare(grants);
 
 Both packages remain zero-dependency ESM TypeScript packages targeting Node `>= 24.0.0`:
 
-- **`@scb/core`** adds the pure, transport-neutral HTTP request evaluator (`evaluateScbHttpRequest` plus RFC 3986 path canonicalization and Basic-auth / query-parameter helpers). Keeping the evaluator in `@scb/core` lets any TypeScript proxy (Vercel Sandbox `forwardURL`, Envoy `ext_authz`, Cloudflare Workers, or local Node proxies) share one conformant engine tested directly against `conformance/v0.1/SCB-01.json` through `SCB-19.json`.
+- **`@scb/core`** adds the pure, transport-neutral HTTP request evaluator (`evaluateScbHttpRequest` plus RFC 3986 path canonicalization and Basic-auth / query-parameter helpers). Keeping the evaluator in `@scb/core` lets any TypeScript proxy (Vercel Sandbox `forwardURL`, Envoy `ext_authz`, Cloudflare Workers, or local Node proxies) share one conformant engine tested directly against `conformance/v0.1/SCB-01.json` through `SCB-19.json` and `SCB-22.json`.
 - **`@scb/vercel-sandbox-adapter`** keeps its root export (`.`) pure and free of Node I/O, exporting `lowerScbGrantsToForwardPolicy` and `createForwardedScbBinder` (with Tier 1 lowering and `compileVercelSandboxPolicy` retired when RFC 0001 was withdrawn).
 - **`@scb/vercel-sandbox-adapter/proxy`** adds the runtime proxy entry point (`createVercelSandboxNodeHandler`, `createVercelSandboxFetchHandler`, OIDC JWKS verification via `node:crypto` + `fetch`, `ScbSessionGrantStore`, `createInMemorySessionGrantStore`, and `sealSessionState` / `openSessionState`).
 
 ### 4.2 Transport-Neutral Evaluator (`evaluateScbHttpRequest` in `@scb/core`)
 
-In v1, `evaluateScbHttpRequest` implements five capabilities covering **`SCB-01` through `SCB-19`**:
+In v1, `evaluateScbHttpRequest` implements six capabilities covering **`SCB-01` through `SCB-19`** and **`SCB-22`**:
 
 - `scb.core` (`authorization`, `header`, `authorization_basic_password`, placeholder matching, multi-slot and multi-grant dispatch, `SCB-04`/`SCB-05` misbound rejection, `SCB-06` plaintext refusal, `SCB-08`/`SCB-09`/`SCB-10` live lifecycle checks, `SCB-11` body non-mutation, `SCB-12` duplicate slot detection, `SCB-14` multi-grant same-host dispatch, `SCB-15` unauthenticated passthrough)
 - `scb.l7_rules` (strict RFC 3986 path canonicalization, raw backslash / invalid percent-encoding rejection as `400 scb_malformed_path`, `deny`-before-`allow` evaluation)
 - `scb.inject` (ambient injection mode)
+- `scb.companion` (`SCB-22`, conditional companion headers such as `x-vercel-ai-gateway-team` attached only on matched placeholder requests, overwriting spoofed guest values while keeping unauthenticated requests untouched)
 - `scb.basic_username` (`SCB-18`, preserving guest password while substituting username)
 - `scb.query` (`SCB-19`, query-parameter placement)
 
@@ -218,7 +219,7 @@ Because `evaluateScbHttpRequest` takes raw `[name, value]` header pairs and `raw
 
 Reuses `@scb/core` batch validation, placeholder rendering, host-overlap detection, and `policy-compose.ts`:
 
-- **Capability admission:** Admits `["scb.core", "scb.l7_rules", "scb.inject", "scb.basic_username", "scb.query"]` by default (overrideable via `capabilities`), rejecting `scb.path_template` and `scb.aws_sigv4` fail-closed.
+- **Capability admission:** Admits `["scb.core", "scb.l7_rules", "scb.inject", "scb.companion", "scb.basic_username", "scb.query"]` by default (overrideable via `capabilities`), rejecting `scb.path_template` and `scb.aws_sigv4` fail-closed.
 - **`forwardURL` validation:** Requires an `https://` URL with no userinfo and no fragment. Fails closed if `basePolicy` exposes the proxy's own hostname to direct guest egress unless `allowDirectProxyHost: true` is explicitly passed.
 - **Rule emission:** Emits `allow[host] = [{ forwardURL }]` for each distinct endpoint host across the batch, enforcing RFC 0001 Section 8.2's exact-vs-wildcard shadowing rules against `basePolicy`.
 - **Zero-secret guarantee:** Returns `networkPolicy`, `guestEnv`, `guestFiles`, `grants` (metadata only), `nextExpiryMs`, and `degradations` (noting only residual wire limits such as `http/1.1` ALPN on forwarded hosts). Raw secrets never appear anywhere in the return object.
@@ -320,7 +321,7 @@ On `2026-12-20`, we ran Probe #4 against live `@vercel/sandbox@5.1.0` across a f
 
 ## 6. Conformance Impact
 
-Compared to RFC 0001 Tier 1 (`match-headers`), Tier 2 closes every high-severity Tier 1 degradation across `SCB-01` through `SCB-19`:
+Compared to RFC 0001 Tier 1 (`match-headers`), Tier 2 closes every high-severity Tier 1 degradation across `SCB-01` through `SCB-19` and `SCB-22`:
 
 | Vector / Requirement | Tier 1 (`NetworkPolicy` lowering) | Tier 2 Node Handler | Tier 2 Web Fetch Handler |
 | --- | --- | --- | --- |
@@ -330,6 +331,7 @@ Compared to RFC 0001 Tier 1 (`match-headers`), Tier 2 closes every high-severity
 | `SCB-12` (Duplicate bound headers) | Overwrites atomically; no `400` | Enforces `400 scb_duplicate_slot` via `rawHeaders` | `Authorization` `400` at edge; custom headers joined by Fetch `Headers` |
 | `SCB-16` (`deny` rules & path traversal) | Fails closed on all `deny` rules | Raw `Vercel-Forwarded-Path` + RFC 3986 canonicalization | Raw `Vercel-Forwarded-Path` + RFC 3986 canonicalization |
 | `SCB-19` (Query placement) | Fails closed (`scb_unsupported`) | Supported | Supported |
+| `SCB-22` (Companion headers) | Fails closed (`scb_unsupported`) | Supported | Supported |
 | `SCB-20`, `SCB-21` (Path template, SigV4) | Fails closed (`scb_unsupported`) | Fails closed in v1 (`scb_unsupported`) | Fails closed in v1 (`scb_unsupported`) |
 | SCB v0.1 §7.4 (Pause, resume, `Sandbox.fork()`) | High degradation (`NetworkPolicy` retains secrets) | Preserved structurally (secret-free policy + `403` on unknown `sandbox_id`) | Preserved structurally (secret-free policy + `403` on unknown `sandbox_id`) |
 | Upstream ALPN | HTTP/1.1 and HTTP/2 | `http/1.1` ALPN on forwarded hosts (Probe #3) | `http/1.1` ALPN on forwarded hosts (Probe #3) |
@@ -358,7 +360,7 @@ Compared to RFC 0001 Tier 1 (`match-headers`), Tier 2 closes every high-severity
 
 Reference implementation and conformance verification are now complete across both packages:
 
-- **`@scb/core` ([`evaluate.ts`](../packages/scb-core/src/evaluate.ts)):** Pure transport-neutral `evaluateScbHttpRequest`, `canonicalizeRequestPath`, `evaluateEndpointRules`, `matchPathGlob`, `rfc3986PercentEncode`, and `validateScbInPlaceRefresh`, verified against all 21 `conformance/v0.1/SCB-01.json`–`SCB-21.json` fixtures (`SCB-01`–`SCB-19` executed end-to-end; `SCB-20`/`SCB-21` failing closed with `scb_unsupported`).
+- **`@scb/core` ([`evaluate.ts`](../packages/scb-core/src/evaluate.ts)):** Pure transport-neutral `evaluateScbHttpRequest`, `canonicalizeRequestPath`, `evaluateEndpointRules`, `matchPathGlob`, `rfc3986PercentEncode`, and `validateScbInPlaceRefresh`, verified against all 22 `conformance/v0.1/SCB-01.json`–`SCB-22.json` fixtures (`SCB-01`–`SCB-19` and `SCB-22` executed end-to-end; `SCB-20`/`SCB-21` failing closed with `scb_unsupported`).
 - **`@scb/vercel-sandbox-adapter` ([`forward.ts`](../packages/vercel-sandbox-adapter/src/forward.ts), [`binder.ts`](../packages/vercel-sandbox-adapter/src/binder.ts)):** Secret-free `forwardURL` compiler `lowerScbGrantsToForwardPolicy` and `ScbSessionBinder` implementation `createForwardedScbBinder`.
 - **`@scb/vercel-sandbox-adapter/proxy` ([`src/proxy/`](../packages/vercel-sandbox-adapter/src/proxy/)):** Zero-dependency RS256 OIDC JWKS verifier (`createSandboxOidcVerifier`), Node primary handler (`createVercelSandboxNodeHandler`) with DNS-pinned private-IP SSRF blocking and HTTP/1.1 keep-alive streaming, opt-in Web Fetch adapter (`createVercelSandboxFetchHandler`), `createInMemorySessionGrantStore`, and AAD-bound AES-256-GCM session sealing (`sealSessionState` / `openSessionState`).
 

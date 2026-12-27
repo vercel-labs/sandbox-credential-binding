@@ -1044,6 +1044,27 @@ describe("@scb/core evaluateScbHttpRequest — extra security edge cases", () =>
     assert.equal(dup.status, 400);
     assert.equal(dup.error, "scb_duplicate_slot");
 
+    // Guest `Connection` header nominating a bound companion header is rejected
+    // with 400 scb_duplicate_slot so hop-by-hop scrubbing cannot strip it.
+    const hopByHopSmuggle = evaluateScbHttpRequest(
+      {
+        scheme: "https",
+        sni: "ai-gateway.vercel.sh",
+        host: "ai-gateway.vercel.sh",
+        method: "POST",
+        rawPath: "/v1/chat/completions",
+        rawHeaders: [
+          ["Authorization", `Bearer ${ph}`],
+          ["Connection", "keep-alive, X-Vercel-AI-Gateway-Team"],
+        ],
+      },
+      { grants: [grant] },
+      { nowMs: Date.parse("2026-12-20T00:00:00.000Z") },
+    );
+    assert.equal(hopByHopSmuggle.action, "reject");
+    assert.equal(hopByHopSmuggle.status, 400);
+    assert.equal(hopByHopSmuggle.error, "scb_duplicate_slot");
+
     // §7.2 in-place refresh cannot flip companion status on a credential.
     const flipped = structuredClone(grant);
     flipped.profile.credentials[1]!.companion = false;

@@ -1292,6 +1292,22 @@ export function evaluateScbHttpRequest(
     }
   }
 
+  // Collect hop-by-hop header tokens nominated by guest `Connection` headers
+  // (RFC 9110 §7.6.1) so guests cannot smuggle a `Connection: <companion>`
+  // token that causes downstream transport scrubbing to strip an enforced
+  // companion or injected header while retaining substituted auth.
+  const connectionTokens = new Set<string>();
+  for (const [rawName, rawValue] of request.rawHeaders) {
+    if (rawName.toLowerCase() === "connection") {
+      for (const token of rawValue.split(",")) {
+        const trimmed = token.trim().toLowerCase();
+        if (trimmed.length > 0) {
+          connectionTokens.add(trimmed);
+        }
+      }
+    }
+  }
+
   // Step 3b & Step 4: Evaluate companion headers on matched placeholder grants
   // (scb.companion) and mode: "inject" grants (§6.5 Step 4, SCB-17).
   const injectHeadersToSet = new Map<
@@ -1352,6 +1368,13 @@ export function evaluateScbHttpRequest(
           }
         }
         const lower = placement.name.toLowerCase();
+        if (connectionTokens.has(lower)) {
+          return reject(
+            400,
+            "scb_duplicate_slot",
+            `Connection header must not nominate bound companion header "${placement.name}"`,
+          );
+        }
         const phConflictGrant = scheduledHeaderNames.get(lower);
         if (phConflictGrant !== undefined) {
           return reject(
@@ -1461,6 +1484,13 @@ export function evaluateScbHttpRequest(
           matchedGrantIds.add(grant.grant_id);
         } else if (placement.kind === "header") {
           const lower = placement.name.toLowerCase();
+          if (connectionTokens.has(lower)) {
+            return reject(
+              400,
+              "scb_duplicate_slot",
+              `Connection header must not nominate bound injected header "${placement.name}"`,
+            );
+          }
           const phConflictGrant = scheduledHeaderNames.get(lower);
           if (phConflictGrant !== undefined) {
             return reject(

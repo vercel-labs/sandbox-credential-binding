@@ -1049,8 +1049,12 @@ matched `mode == "placeholder"` grants whose endpoint `E` matches
    `<prefix><value>` in Step 5 (overwriting any single guest-supplied header of
    the same name so guests cannot spoof bound tenant or billing headers;
    duplicate guest headers are already rejected with `400 scb_duplicate_slot`
-   in Step 2). If two matched grants or an `inject` grant target the same
-   header slot with different bindings on the same request, reject with `403`
+   in Step 2). If any request `Connection` header nominates the companion
+   header name as a hop-by-hop token (RFC 9110 §7.6.1), reject with `400`
+   (`scb_duplicate_slot`) so downstream hop-by-hop scrubbing cannot strip an
+   enforced companion header while leaving substituted authentication intact.
+   If two matched grants or an `inject` grant target the same header slot with
+   different bindings on the same request, reject with `403`
    (`scb_grant_conflict`).
 
 #### Step 4 — Evaluate Inject Grants

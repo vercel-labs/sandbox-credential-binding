@@ -157,7 +157,7 @@ article:has([data-rfc-header]) table:has(thead th:nth-child(5)) :is(th, td) code
 }
 
 /* Suppress link underlines slicing across pure code-pill links (such as
-   auto-linked SCB-01..SCB-21 conformance pills and repo directory pills) and
+   auto-linked SCB-01..SCB-22 conformance pills and repo directory pills) and
    highlight the pill border/surface on hover instead. */
 article a:has(> code:only-child) {
   text-decoration: none;

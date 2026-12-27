@@ -257,7 +257,7 @@ const HomePage = async () => {
           <div className="border-b border-gray-alpha-300 px-4 py-3.5">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[10px] tracking-wider text-gray-900 uppercase">
-                Optional Capabilities (6)
+                Optional Capabilities ({optionalCapabilities.length})
               </span>
               <Link
                 className="text-[10px] text-gray-900 underline-offset-4 hover:text-gray-1000 hover:underline"

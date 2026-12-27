@@ -15,6 +15,8 @@ import type {
   AuthorizeMatchedRequestDecision,
   SandboxOidcVerifier,
   ScbMatchedGrantMetadata,
+  ScbProxyRequestStage,
+  ScbProxyRequestSummary,
   ScbSandboxSessionKey,
   ScbSessionState,
   VercelSandboxFetchHandler,
@@ -169,22 +171,57 @@ function extractWireEnvelope(
   };
 }
 
+function resolveTenantMode(
+  options: VercelSandboxProxyCommonOptions,
+): "allowlist" | "grant-store" {
+  const tenantMode = options.tenantMode ?? "allowlist";
+  if (tenantMode !== "allowlist" && tenantMode !== "grant-store") {
+    throw new Error(`unsupported tenantMode "${String(tenantMode)}"`);
+  }
+  if (
+    tenantMode === "grant-store" &&
+    options.onUnknownSession === "passthrough"
+  ) {
+    throw new Error(
+      'tenantMode "grant-store" cannot be combined with onUnknownSession "passthrough"',
+    );
+  }
+  return tenantMode;
+}
+
 function resolveVerifier(
   options: VercelSandboxProxyCommonOptions,
 ): SandboxOidcVerifier {
+  const tenantMode = resolveTenantMode(options);
   return (
     options.oidcVerifier ??
     createSandboxOidcVerifier({
       forwardURL: options.forwardURL,
       allowedTeamIds: options.allowedTeamIds,
       allowedProjectIds: options.allowedProjectIds,
+      allowPerCallAuthorization: tenantMode === "grant-store",
       oidcIssuerBaseUrl: options.oidcIssuerBaseUrl,
       clockSkewSec: options.clockSkewSec,
       jwksCacheTtlMs: options.jwksCacheTtlMs,
+      maxJwksCacheEntries: options.maxJwksCacheEntries,
       jwksFetch: options.jwksFetch,
       nowMs: options.nowMs,
     })
   );
+}
+
+function emitRequestComplete(
+  options: VercelSandboxProxyCommonOptions,
+  summary: ScbProxyRequestSummary,
+): void {
+  if (!options.onRequestComplete) {
+    return;
+  }
+  try {
+    options.onRequestComplete(summary);
+  } catch {
+    // Telemetry callbacks must never interfere with proxy responses.
+  }
 }
 
 const DEFAULT_MAX_HOOK_BODY_BYTES = 1_048_576;
@@ -458,12 +495,19 @@ type CoreEvaluationStepResult =
       readonly port: number;
       readonly path: string;
       readonly headers: readonly ScbRawHeader[];
+      readonly sessionKey: ScbSandboxSessionKey;
+      readonly matchedGrantIds: readonly string[];
     }
   | {
       readonly ok: false;
+      readonly stage: ScbProxyRequestStage;
       readonly status: number;
       readonly error: string;
       readonly message?: string;
+      readonly host?: string;
+      readonly port?: number;
+      readonly sessionKey?: ScbSandboxSessionKey;
+      readonly matchedGrantIds: readonly string[];
     };
 
 async function evaluateForwardedRequest(
@@ -478,12 +522,58 @@ async function evaluateForwardedRequest(
 ): Promise<CoreEvaluationStepResult> {
   const envelope = extractWireEnvelope(rawHeaders);
   if (!envelope.ok) {
-    return { ok: false, status: envelope.status, error: envelope.error };
+    return {
+      ok: false,
+      stage: "envelope",
+      status: envelope.status,
+      error: envelope.error,
+      matchedGrantIds: [],
+    };
   }
 
-  const verified = await verifier.verify(envelope.oidcToken);
+  const tenantMode = options.tenantMode ?? "allowlist";
+  const preloaded: {
+    key: ScbSandboxSessionKey;
+    state: ScbSessionState | null;
+  }[] = [];
+  const verified =
+    tenantMode === "grant-store"
+      ? await verifier.verify(envelope.oidcToken, {
+          authorizeSession: async (unverifiedKey) => {
+            const snapshotKey: ScbSandboxSessionKey = {
+              teamId: unverifiedKey.teamId,
+              projectId: unverifiedKey.projectId,
+              sessionId: unverifiedKey.sessionId,
+            };
+            const state = await options.grantStore.getSessionState(snapshotKey);
+            preloaded.length = 0;
+            preloaded.push({ key: snapshotKey, state });
+            return state !== null;
+          },
+        })
+      : await verifier.verify(envelope.oidcToken);
+
   if (!verified.ok) {
-    return { ok: false, status: 401, error: "scb_oidc_unauthorized" };
+    if (verified.code === "session_unauthorized") {
+      return {
+        ok: false,
+        stage: "session",
+        status: 403,
+        error: "scb_session_unauthorized",
+        host: envelope.host,
+        port: envelope.port,
+        matchedGrantIds: [],
+      };
+    }
+    return {
+      ok: false,
+      stage: "oidc",
+      status: 401,
+      error: "scb_oidc_unauthorized",
+      host: envelope.host,
+      port: envelope.port,
+      matchedGrantIds: [],
+    };
   }
 
   const sessionKey: ScbSandboxSessionKey = {
@@ -493,13 +583,30 @@ async function evaluateForwardedRequest(
   };
 
   // Never cache session state internally: call grantStore on every request for synchronous SCB-09 revocation.
-  const storedState = await options.grantStore.getSessionState(sessionKey);
+  // Only reuse a pre-JWKS lookup when its key matches the verified OIDC claims identically.
+  const preloadedEntry = preloaded[0];
+  const storedState =
+    preloadedEntry !== undefined &&
+    preloadedEntry.key.teamId === sessionKey.teamId &&
+    preloadedEntry.key.projectId === sessionKey.projectId &&
+    preloadedEntry.key.sessionId === sessionKey.sessionId
+      ? preloadedEntry.state
+      : await options.grantStore.getSessionState(sessionKey);
   let effectiveState: ScbSessionState;
 
   if (storedState === null) {
     const unknownPolicy = options.onUnknownSession ?? "deny";
     if (unknownPolicy === "deny") {
-      return { ok: false, status: 403, error: "scb_session_unauthorized" };
+      return {
+        ok: false,
+        stage: "session",
+        status: 403,
+        error: "scb_session_unauthorized",
+        host: envelope.host,
+        port: envelope.port,
+        sessionKey,
+        matchedGrantIds: [],
+      };
     }
     effectiveState = { grants: [], tombstones: [] };
   } else {
@@ -507,7 +614,16 @@ async function evaluateForwardedRequest(
       storedState.expectedSandboxName !== undefined &&
       verified.claims.sandbox_name !== storedState.expectedSandboxName
     ) {
-      return { ok: false, status: 403, error: "scb_session_unauthorized" };
+      return {
+        ok: false,
+        stage: "session",
+        status: 403,
+        error: "scb_session_unauthorized",
+        host: envelope.host,
+        port: envelope.port,
+        sessionKey,
+        matchedGrantIds: [],
+      };
     }
     effectiveState = storedState;
   }
@@ -530,7 +646,16 @@ async function evaluateForwardedRequest(
   );
 
   if (decision.action === "reject") {
-    return { ok: false, status: decision.status, error: decision.error };
+    return {
+      ok: false,
+      stage: "evaluate",
+      status: decision.status,
+      error: decision.error,
+      host: envelope.host,
+      port: envelope.port,
+      sessionKey,
+      matchedGrantIds: [],
+    };
   }
 
   let outPath = decision.path;
@@ -543,7 +668,16 @@ async function evaluateForwardedRequest(
 
     const canonical = canonicalizeRequestPath(rawPathOnly);
     if (!canonical.ok) {
-      return { ok: false, status: 400, error: "scb_malformed_path" };
+      return {
+        ok: false,
+        stage: "policy",
+        status: 400,
+        error: "scb_malformed_path",
+        host: decision.host,
+        port: decision.port,
+        sessionKey,
+        matchedGrantIds: decision.matchedGrantIds,
+      };
     }
 
     const decQIdx = decision.path.indexOf("?");
@@ -595,7 +729,16 @@ async function evaluateForwardedRequest(
         readBody: bodyReader.readBody,
       });
     } catch {
-      return { ok: false, status: 500, error: "scb_policy_error" };
+      return {
+        ok: false,
+        stage: "policy",
+        status: 500,
+        error: "scb_policy_error",
+        host: decision.host,
+        port: decision.port,
+        sessionKey,
+        matchedGrantIds: decision.matchedGrantIds,
+      };
     }
 
     if (
@@ -638,18 +781,41 @@ async function evaluateForwardedRequest(
           : undefined;
       return {
         ok: false,
+        stage: "policy",
         status,
         error,
         ...(message !== undefined ? { message } : {}),
+        host: decision.host,
+        port: decision.port,
+        sessionKey,
+        matchedGrantIds: decision.matchedGrantIds,
       };
     }
 
     const bodyStateAfterHook = bodyReader.getState();
     if (bodyStateAfterHook.kind === "exceeded") {
-      return { ok: false, status: 413, error: "scb_payload_too_large" };
+      return {
+        ok: false,
+        stage: "policy",
+        status: 413,
+        error: "scb_payload_too_large",
+        host: decision.host,
+        port: decision.port,
+        sessionKey,
+        matchedGrantIds: decision.matchedGrantIds,
+      };
     }
     if (bodyStateAfterHook.kind === "failed") {
-      return { ok: false, status: 400, error: "scb_body_read_error" };
+      return {
+        ok: false,
+        stage: "policy",
+        status: 400,
+        error: "scb_body_read_error",
+        host: decision.host,
+        port: decision.port,
+        sessionKey,
+        matchedGrantIds: decision.matchedGrantIds,
+      };
     }
   }
 
@@ -659,6 +825,8 @@ async function evaluateForwardedRequest(
     port: decision.port,
     path: outPath,
     headers: decision.headers,
+    sessionKey,
+    matchedGrantIds: decision.matchedGrantIds,
   };
 }
 
@@ -707,6 +875,9 @@ export function createVercelSandboxNodeHandler(
     });
 
   return async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    const nowFn = options.nowMs ?? Date.now;
+    const startedAtMs = nowFn();
+    const method = req.method ?? "GET";
     const rawPairs: ScbRawHeader[] = [];
     for (let i = 0; i + 1 < req.rawHeaders.length; i += 2) {
       rawPairs.push([req.rawHeaders[i]!, req.rawHeaders[i + 1]!]);
@@ -717,7 +888,7 @@ export function createVercelSandboxNodeHandler(
     let evaluated: CoreEvaluationStepResult;
     try {
       evaluated = await evaluateForwardedRequest(
-        req.method ?? "GET",
+        method,
         rawPairs,
         verifier,
         options,
@@ -733,6 +904,15 @@ export function createVercelSandboxNodeHandler(
         undefined,
         bodyKind === "exceeded" || bodyKind === "failed",
       );
+      emitRequestComplete(options, {
+        action: "reject",
+        stage: "store",
+        status: 503,
+        method,
+        matchedGrantIds: [],
+        errorCode: "scb_store_error",
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       return;
     }
     if (!evaluated.ok) {
@@ -745,6 +925,20 @@ export function createVercelSandboxNodeHandler(
         evaluated.message,
         bodyKind === "exceeded" || bodyKind === "failed",
       );
+      emitRequestComplete(options, {
+        action: "reject",
+        stage: evaluated.stage,
+        status: evaluated.status,
+        method,
+        ...(evaluated.host !== undefined ? { host: evaluated.host } : {}),
+        ...(evaluated.port !== undefined ? { port: evaluated.port } : {}),
+        ...(evaluated.sessionKey !== undefined
+          ? { sessionKey: evaluated.sessionKey }
+          : {}),
+        matchedGrantIds: evaluated.matchedGrantIds,
+        errorCode: evaluated.error,
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       return;
     }
 
@@ -756,7 +950,7 @@ export function createVercelSandboxNodeHandler(
 
     try {
       const upstream = await transport({
-        method: req.method ?? "GET",
+        method,
         host: evaluated.host,
         port: evaluated.port,
         path: evaluated.path,
@@ -779,6 +973,17 @@ export function createVercelSandboxNodeHandler(
         }
       }
       res.writeHead(upstream.status, outHeaderDict);
+      emitRequestComplete(options, {
+        action: "forward",
+        stage: "upstream",
+        status: upstream.status,
+        method,
+        host: evaluated.host,
+        port: evaluated.port,
+        sessionKey: evaluated.sessionKey,
+        matchedGrantIds: evaluated.matchedGrantIds,
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       upstream.body.on("error", () => {
         if (!res.destroyed) {
           res.destroy();
@@ -794,9 +999,33 @@ export function createVercelSandboxNodeHandler(
       req.resume();
       if (err instanceof UpstreamSsrfBlockedError) {
         sendNodeJsonError(res, 403, "scb_upstream_blocked");
+        emitRequestComplete(options, {
+          action: "reject",
+          stage: "upstream",
+          status: 403,
+          method,
+          host: evaluated.host,
+          port: evaluated.port,
+          sessionKey: evaluated.sessionKey,
+          matchedGrantIds: evaluated.matchedGrantIds,
+          errorCode: "scb_upstream_blocked",
+          durationMs: Math.max(0, nowFn() - startedAtMs),
+        });
         return;
       }
       sendNodeJsonError(res, 502, "scb_upstream_failed");
+      emitRequestComplete(options, {
+        action: "reject",
+        stage: "upstream",
+        status: 502,
+        method,
+        host: evaluated.host,
+        port: evaluated.port,
+        sessionKey: evaluated.sessionKey,
+        matchedGrantIds: evaluated.matchedGrantIds,
+        errorCode: "scb_upstream_failed",
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
     }
   };
 }
@@ -818,6 +1047,8 @@ export function createVercelSandboxFetchHandler(
   const upstreamFetch = options.upstreamFetch ?? fetch;
 
   return async (req: Request): Promise<Response> => {
+    const nowFn = options.nowMs ?? Date.now;
+    const startedAtMs = nowFn();
     const rawPairs: ScbRawHeader[] = [];
     req.headers.forEach((value, name) => {
       rawPairs.push([name, value]);
@@ -835,6 +1066,15 @@ export function createVercelSandboxFetchHandler(
         bodyReader,
       );
     } catch {
+      emitRequestComplete(options, {
+        action: "reject",
+        stage: "store",
+        status: 503,
+        method: req.method,
+        matchedGrantIds: [],
+        errorCode: "scb_store_error",
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       return new Response(JSON.stringify({ error: "scb_store_error" }), {
         status: 503,
         headers: {
@@ -844,6 +1084,20 @@ export function createVercelSandboxFetchHandler(
       });
     }
     if (!evaluated.ok) {
+      emitRequestComplete(options, {
+        action: "reject",
+        stage: evaluated.stage,
+        status: evaluated.status,
+        method: req.method,
+        ...(evaluated.host !== undefined ? { host: evaluated.host } : {}),
+        ...(evaluated.port !== undefined ? { port: evaluated.port } : {}),
+        ...(evaluated.sessionKey !== undefined
+          ? { sessionKey: evaluated.sessionKey }
+          : {}),
+        matchedGrantIds: evaluated.matchedGrantIds,
+        errorCode: evaluated.error,
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       const bodyPayload =
         evaluated.message !== undefined
           ? { error: evaluated.error, message: evaluated.message }
@@ -905,12 +1159,35 @@ export function createVercelSandboxFetchHandler(
       }
       respHeaders.delete("transfer-encoding");
       respHeaders.delete("connection");
+      emitRequestComplete(options, {
+        action: "forward",
+        stage: "upstream",
+        status: upstreamRes.status,
+        method: req.method,
+        host: evaluated.host,
+        port: evaluated.port,
+        sessionKey: evaluated.sessionKey,
+        matchedGrantIds: evaluated.matchedGrantIds,
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       return new Response(upstreamRes.body, {
         status: upstreamRes.status,
         statusText: upstreamRes.statusText,
         headers: respHeaders,
       });
     } catch {
+      emitRequestComplete(options, {
+        action: "reject",
+        stage: "upstream",
+        status: 502,
+        method: req.method,
+        host: evaluated.host,
+        port: evaluated.port,
+        sessionKey: evaluated.sessionKey,
+        matchedGrantIds: evaluated.matchedGrantIds,
+        errorCode: "scb_upstream_failed",
+        durationMs: Math.max(0, nowFn() - startedAtMs),
+      });
       return new Response(JSON.stringify({ error: "scb_upstream_failed" }), {
         status: 502,
         headers: {

@@ -13,6 +13,7 @@ import { describe, it } from "node:test";
 import type { ScbGrant } from "@scb/core";
 import {
   type AuthorizeMatchedRequestContext,
+  type ScbProxyRequestSummary,
   type UpstreamNodeRequest,
   UpstreamSsrfBlockedError,
   type UpstreamNodeTransport,
@@ -2159,6 +2160,366 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     } finally {
       await new Promise<void>((resolve) => abortServer.close(() => resolve()));
     }
+  });
+
+  it("supports multi-tenant tenantMode: 'grant-store' with zero JWKS fetches for unknown sessions, single store read, and bounded LRU JWKS eviction", async () => {
+    const keyAlpha = makeRsaKeypair("kid-alpha");
+    const keyBeta = makeRsaKeypair("kid-beta");
+    const keyGamma = makeRsaKeypair("kid-gamma");
+    const keyForged = makeRsaKeypair("kid-alpha");
+
+    const jwksByTeam: Record<string, unknown> = {
+      team_alpha: { keys: [keyAlpha.jwk] },
+      team_beta: { keys: [keyBeta.jwk] },
+      team_gamma: { keys: [keyGamma.jwk] },
+    };
+
+    const backing = createInMemorySessionGrantStore();
+    let storeReads = 0;
+    const countingStore = {
+      async getSessionState(key: { teamId: string; projectId: string; sessionId: string }) {
+        storeReads += 1;
+        return backing.getSessionState(key);
+      },
+    };
+
+    backing.putSessionGrants(
+      { teamId: "team_alpha", projectId: "prj_alpha", sessionId: "sbx_alpha_1" },
+      [makeBearerGrant("secret_alpha")],
+    );
+    backing.putSessionGrants(
+      { teamId: "team_beta", projectId: "prj_beta", sessionId: "sbx_beta_1" },
+      [makeBearerGrant("secret_beta")],
+    );
+    backing.putSessionGrants(
+      { teamId: "team_gamma", projectId: "prj_gamma", sessionId: "sbx_gamma_1" },
+      [makeBearerGrant("secret_gamma")],
+    );
+
+    // Combining tenantMode: "grant-store" with onUnknownSession: "passthrough" fails closed at startup.
+    assert.throws(
+      () =>
+        createVercelSandboxFetchHandler({
+          forwardURL: FORWARD_URL,
+          tenantMode: "grant-store",
+          onUnknownSession: "passthrough",
+          grantStore: countingStore,
+        }),
+      /grant-store.*passthrough/i,
+    );
+
+    const fetchedTeams: string[] = [];
+    const seenAuth: string[] = [];
+    const handler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      tenantMode: "grant-store",
+      grantStore: countingStore,
+      maxJwksCacheEntries: 2,
+      nowMs: () => NOW_MS,
+      jwksFetch: async (input) => {
+        const url = String(input);
+        const match = url.match(/https:\/\/oidc\.vercel\.com\/([^/]+)\/\.well-known\/jwks\.json$/);
+        assert.ok(match, `unexpected JWKS url: ${url}`);
+        const team = match[1]!;
+        fetchedTeams.push(team);
+        const body = jwksByTeam[team];
+        return body
+          ? new Response(JSON.stringify(body), { status: 200 })
+          : new Response("not found", { status: 404 });
+      },
+      upstreamFetch: async (_input, init) => {
+        seenAuth.push(new Headers(init?.headers).get("authorization") ?? "");
+        return new Response("ok", { status: 200 });
+      },
+    });
+
+    const makeReq = (jwt: string) =>
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/items",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      });
+
+    // 1. Unknown session on an arbitrary team returns 403 with ZERO JWKS fetches.
+    const unknownJwt = signJwt(
+      { alg: "RS256", kid: "kid-alpha" },
+      makeSandboxClaims({
+        iss: "https://oidc.vercel.com/team_unregistered",
+        team_id: "team_unregistered",
+        project_id: "prj_x",
+        sandbox_id: "sbx_forked_999",
+      }),
+      keyAlpha.privateKey,
+    );
+    const unknownRes = await handler(makeReq(unknownJwt));
+    assert.equal(unknownRes.status, 403);
+    assert.deepEqual(await unknownRes.json(), { error: "scb_session_unauthorized" });
+    assert.deepEqual(fetchedTeams, []);
+    assert.equal(storeReads, 1);
+
+    // 2. Path-traversal team_id is rejected with 401 BEFORE grantStore or JWKS fetch.
+    const traversalJwt = signJwt(
+      { alg: "RS256", kid: "kid-alpha" },
+      makeSandboxClaims({
+        iss: "https://oidc.vercel.com/../evil",
+        team_id: "../evil",
+        project_id: "prj_x",
+        sandbox_id: "sbx_1",
+      }),
+      keyAlpha.privateKey,
+    );
+    const traversalRes = await handler(makeReq(traversalJwt));
+    assert.equal(traversalRes.status, 401);
+    assert.equal(storeReads, 1);
+    assert.deepEqual(fetchedTeams, []);
+
+    // 3. Forged RS256 signature on an existing session returns 401 and never forwards.
+    const forgedAlphaJwt = signJwt(
+      { alg: "RS256", kid: "kid-alpha" },
+      makeSandboxClaims({
+        iss: "https://oidc.vercel.com/team_alpha",
+        team_id: "team_alpha",
+        project_id: "prj_alpha",
+        sandbox_id: "sbx_alpha_1",
+      }),
+      keyForged.privateKey,
+    );
+    const forgedRes = await handler(makeReq(forgedAlphaJwt));
+    assert.equal(forgedRes.status, 401);
+    assert.deepEqual(seenAuth, []);
+
+    // 4. Registered sessions across three customer teams succeed with 1 store read each
+    //    and LRU eviction (maxJwksCacheEntries: 2) evicts team_alpha after team_beta + team_gamma.
+    const alphaJwt = signJwt(
+      { alg: "RS256", kid: "kid-alpha" },
+      makeSandboxClaims({
+        iss: "https://oidc.vercel.com/team_alpha",
+        team_id: "team_alpha",
+        project_id: "prj_alpha",
+        sandbox_id: "sbx_alpha_1",
+      }),
+      keyAlpha.privateKey,
+    );
+    const betaJwt = signJwt(
+      { alg: "RS256", kid: "kid-beta" },
+      makeSandboxClaims({
+        iss: "https://oidc.vercel.com/team_beta",
+        team_id: "team_beta",
+        project_id: "prj_beta",
+        sandbox_id: "sbx_beta_1",
+      }),
+      keyBeta.privateKey,
+    );
+    const gammaJwt = signJwt(
+      { alg: "RS256", kid: "kid-gamma" },
+      makeSandboxClaims({
+        iss: "https://oidc.vercel.com/team_gamma",
+        team_id: "team_gamma",
+        project_id: "prj_gamma",
+        sandbox_id: "sbx_gamma_1",
+      }),
+      keyGamma.privateKey,
+    );
+
+    const readsBeforeAlpha = storeReads;
+    assert.equal((await handler(makeReq(alphaJwt))).status, 200);
+    assert.equal(storeReads, readsBeforeAlpha + 1, "expected exactly one grantStore read");
+
+    assert.equal((await handler(makeReq(betaJwt))).status, 200);
+    assert.equal((await handler(makeReq(gammaJwt))).status, 200);
+    const fetchesBeforeAlphaReload = fetchedTeams.length;
+    assert.equal((await handler(makeReq(alphaJwt))).status, 200);
+    assert.equal(
+      fetchedTeams.length,
+      fetchesBeforeAlphaReload + 1,
+      "team_alpha should have been evicted from the 2-entry LRU JWKS cache",
+    );
+    assert.deepEqual(seenAuth, [
+      "Bearer secret_alpha",
+      "Bearer secret_beta",
+      "Bearer secret_gamma",
+      "Bearer secret_alpha",
+    ]);
+
+    // 5. Custom oidcVerifier whose verified claims differ from unverifiedKey must NOT reuse preloadedState.
+    const mismatchedHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      tenantMode: "grant-store",
+      grantStore: backing,
+      nowMs: () => NOW_MS,
+      oidcVerifier: {
+        async verify(_token, verifyOpts) {
+          await verifyOpts?.authorizeSession?.({
+            teamId: "team_alpha",
+            projectId: "prj_alpha",
+            sessionId: "sbx_alpha_1",
+          });
+          return {
+            ok: true,
+            claims: {
+              iss: "https://oidc.vercel.com/team_beta",
+              aud: FORWARD_URL,
+              team_id: "team_beta",
+              project_id: "prj_beta",
+              sandbox_id: "sbx_unregistered_mismatch",
+              workload_type: "sandbox",
+              exp: Math.floor(NOW_MS / 1000) + 3600,
+            },
+          };
+        },
+      },
+      upstreamFetch: async () => new Response("must not forward", { status: 200 }),
+    });
+    const mismatchRes = await mismatchedHandler(makeReq(alphaJwt));
+    assert.equal(mismatchRes.status, 403);
+    assert.deepEqual(await mismatchRes.json(), { error: "scb_session_unauthorized" });
+  });
+
+  it("emits secret-free ScbProxyRequestSummary via onRequestComplete across outcomes without breaking responses when the hook throws", async () => {
+    const key1 = makeRsaKeypair("kid-1");
+    const store = createInMemorySessionGrantStore();
+    const sessionKey = {
+      teamId: TEAM_ID,
+      projectId: PROJECT_ID,
+      sessionId: SESSION_ID,
+    };
+    const SECRET = "super_secret_never_logged_999";
+    store.putSessionGrants(sessionKey, [makeBearerGrant(SECRET)]);
+
+    const summaries: ScbProxyRequestSummary[] = [];
+    let shouldThrowInHook = false;
+    const handler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      allowedTeamIds: [TEAM_ID],
+      grantStore: store,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [key1.jwk] }), { status: 200 }),
+      upstreamFetch: async () => new Response("ok", { status: 201 }),
+      onRequestComplete: (summary) => {
+        summaries.push(summary);
+        if (shouldThrowInHook) {
+          throw new Error("telemetry sink down");
+        }
+      },
+    });
+
+    const jwt = signJwt(
+      { alg: "RS256", kid: "kid-1" },
+      makeSandboxClaims(),
+      key1.privateKey,
+    );
+
+    // 1. Authenticated forward reports matchedGrantIds and upstream status.
+    const rOk = await handler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/deploy",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(rOk.status, 201);
+
+    // 2. Unauthenticated passthrough reports action: "forward" with empty matchedGrantIds.
+    shouldThrowInHook = true;
+    const rPass = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/public",
+        },
+      }),
+    );
+    assert.equal(rPass.status, 201, "throwing onRequestComplete must not break response");
+    shouldThrowInHook = false;
+
+    // 3. Revoked grant reports stage: "evaluate", status: 403, errorCode: "scb_grant_revoked".
+    store.revokeSessionGrant(sessionKey, "gr-bearer");
+    const rRevoked = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-sandbox-oidc-token": jwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/deploy",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+      }),
+    );
+    assert.equal(rRevoked.status, 403);
+
+    // 4. Missing OIDC header reports stage: "envelope", status: 401.
+    const rMissing = await handler(
+      new Request(FORWARD_URL, {
+        method: "GET",
+        headers: {
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/deploy",
+        },
+      }),
+    );
+    assert.equal(rMissing.status, 401);
+
+    assert.equal(summaries.length, 4);
+    assert.deepEqual(
+      summaries.map((s) => ({
+        action: s.action,
+        stage: s.stage,
+        status: s.status,
+        matchedGrantIds: s.matchedGrantIds,
+        errorCode: s.errorCode,
+      })),
+      [
+        {
+          action: "forward",
+          stage: "upstream",
+          status: 201,
+          matchedGrantIds: ["gr-bearer"],
+          errorCode: undefined,
+        },
+        {
+          action: "forward",
+          stage: "upstream",
+          status: 201,
+          matchedGrantIds: [],
+          errorCode: undefined,
+        },
+        {
+          action: "reject",
+          stage: "evaluate",
+          status: 403,
+          matchedGrantIds: [],
+          errorCode: "scb_grant_revoked",
+        },
+        {
+          action: "reject",
+          stage: "envelope",
+          status: 401,
+          matchedGrantIds: [],
+          errorCode: "scb_oidc_unauthorized",
+        },
+      ],
+    );
+    assert.equal(JSON.stringify(summaries).includes(SECRET), false);
+    assert.equal(
+      JSON.stringify(summaries).includes("scb_ph_v1_proxyBearerTestPlaceholder01"),
+      false,
+    );
   });
 });
 

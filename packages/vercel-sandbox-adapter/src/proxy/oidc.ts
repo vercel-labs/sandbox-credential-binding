@@ -10,18 +10,42 @@ import type {
   OidcVerifierOptions,
   OidcVerifyResult,
   SandboxOidcVerifier,
+  SandboxOidcVerifyOptions,
+  ScbSandboxSessionKey,
   VerifiedSandboxOidcClaims,
 } from "./types.ts";
 
 const DEFAULT_OIDC_ISSUER_BASE = "https://oidc.vercel.com";
 const DEFAULT_CLOCK_SKEW_SEC = 5;
 const DEFAULT_JWKS_TTL_MS = 300_000;
+const DEFAULT_MAX_JWKS_CACHE_ENTRIES = 512;
 const REFRESH_COOLDOWN_MS = 10_000;
+const SAFE_TEAM_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const SAFE_CLAIM_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 type CachedJwks = {
   fetchedAtMs: number;
   keysByKid: Map<string, KeyObject>;
 };
+
+function touchLruEntry<K, V>(
+  cache: Map<K, V>,
+  key: K,
+  value: V,
+  maxEntries: number,
+): void {
+  if (cache.has(key)) {
+    cache.delete(key);
+  }
+  cache.set(key, value);
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    cache.delete(oldest);
+  }
+}
 
 function decodeBase64UrlJson(segment: string): unknown {
   if (!/^[A-Za-z0-9_-]+$/.test(segment)) {
@@ -40,22 +64,43 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 /**
  * Creates a zero-dependency RS256 OIDC verifier for `Vercel-Sandbox-Oidc-Token`.
- * Enforces `allowedTeamIds` *before* fetching JWKS so crafted `iss` or
- * untrusted `team_id` values cannot trigger outbound SSRF.
+ * Enforces `allowedTeamIds` and/or `authorizeSession` *before* fetching JWKS so
+ * crafted `iss` or untrusted `team_id` values cannot trigger outbound SSRF or
+ * unbounded JWKS cache growth.
  */
 export function createSandboxOidcVerifier(
   options: OidcVerifierOptions,
 ): SandboxOidcVerifier {
-  const allowedTeamIds = new Set(
-    (options.allowedTeamIds ?? []).filter(
-      (id) => typeof id === "string" && id.length > 0,
-    ),
+  const allowedTeamIdsList = (options.allowedTeamIds ?? []).filter(
+    (id) => typeof id === "string" && id.length > 0,
   );
-  if (allowedTeamIds.size === 0) {
+  const allowedTeamIds =
+    allowedTeamIdsList.length > 0 ? new Set(allowedTeamIdsList) : null;
+  const defaultAuthorizeSession = options.authorizeSession;
+  const allowPerCallAuthorization = options.allowPerCallAuthorization === true;
+
+  if (
+    allowedTeamIds === null &&
+    defaultAuthorizeSession === undefined &&
+    !allowPerCallAuthorization
+  ) {
     throw new Error(
-      "createSandboxOidcVerifier requires at least one entry in allowedTeamIds",
+      "createSandboxOidcVerifier requires at least one entry in allowedTeamIds, authorizeSession, or allowPerCallAuthorization",
     );
   }
+
+  const maxJwksCacheEntries =
+    options.maxJwksCacheEntries ?? DEFAULT_MAX_JWKS_CACHE_ENTRIES;
+  if (
+    typeof maxJwksCacheEntries !== "number" ||
+    !Number.isInteger(maxJwksCacheEntries) ||
+    maxJwksCacheEntries < 1
+  ) {
+    throw new Error(
+      "createSandboxOidcVerifier requires maxJwksCacheEntries to be a positive integer",
+    );
+  }
+
   const allowedProjectIds =
     options.allowedProjectIds && options.allowedProjectIds.length > 0
       ? new Set(options.allowedProjectIds)
@@ -79,14 +124,16 @@ export function createSandboxOidcVerifier(
     const now = nowMsFn();
     const cached = jwksCache.get(teamId);
     if (!forceRefresh && cached && now - cached.fetchedAtMs < jwksTtlMs) {
+      touchLruEntry(jwksCache, teamId, cached, maxJwksCacheEntries);
       return cached.keysByKid;
     }
     if (forceRefresh) {
       const lastRefresh = lastForcedRefreshMs.get(teamId) ?? 0;
       if (cached && now - lastRefresh < REFRESH_COOLDOWN_MS) {
+        touchLruEntry(jwksCache, teamId, cached, maxJwksCacheEntries);
         return cached.keysByKid;
       }
-      lastForcedRefreshMs.set(teamId, now);
+      touchLruEntry(lastForcedRefreshMs, teamId, now, maxJwksCacheEntries);
     }
 
     const jwksUrl = `${issuerBase}/${encodeURIComponent(teamId)}/.well-known/jwks.json`;
@@ -134,12 +181,20 @@ export function createSandboxOidcVerifier(
       }
     }
 
-    jwksCache.set(teamId, { fetchedAtMs: now, keysByKid });
+    touchLruEntry(
+      jwksCache,
+      teamId,
+      { fetchedAtMs: now, keysByKid },
+      maxJwksCacheEntries,
+    );
     return keysByKid;
   }
 
   return {
-    async verify(token: string): Promise<OidcVerifyResult> {
+    async verify(
+      token: string,
+      verifyOptions?: SandboxOidcVerifyOptions,
+    ): Promise<OidcVerifyResult> {
       if (typeof token !== "string" || token.length === 0) {
         return { ok: false, reason: "missing OIDC token" };
       }
@@ -166,7 +221,10 @@ export function createSandboxOidcVerifier(
       }
 
       const teamId = payload.team_id;
-      if (typeof teamId !== "string" || !allowedTeamIds.has(teamId)) {
+      if (typeof teamId !== "string" || !SAFE_TEAM_ID_RE.test(teamId)) {
+        return { ok: false, reason: "missing or invalid team_id claim" };
+      }
+      if (allowedTeamIds !== null && !allowedTeamIds.has(teamId)) {
         return { ok: false, reason: "team_id is not in allowedTeamIds" };
       }
 
@@ -187,16 +245,16 @@ export function createSandboxOidcVerifier(
       }
 
       const projectId = payload.project_id;
-      if (typeof projectId !== "string" || projectId.length === 0) {
-        return { ok: false, reason: "missing project_id claim" };
+      if (typeof projectId !== "string" || !SAFE_CLAIM_ID_RE.test(projectId)) {
+        return { ok: false, reason: "missing or invalid project_id claim" };
       }
       if (allowedProjectIds && !allowedProjectIds.has(projectId)) {
         return { ok: false, reason: "project_id is not in allowedProjectIds" };
       }
 
       const sandboxId = payload.sandbox_id;
-      if (typeof sandboxId !== "string" || sandboxId.length === 0) {
-        return { ok: false, reason: "missing sandbox_id claim" };
+      if (typeof sandboxId !== "string" || !SAFE_CLAIM_ID_RE.test(sandboxId)) {
+        return { ok: false, reason: "missing or invalid sandbox_id claim" };
       }
 
       if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
@@ -211,6 +269,30 @@ export function createSandboxOidcVerifier(
         (typeof payload.nbf !== "number" || nowSec + clockSkewSec < payload.nbf)
       ) {
         return { ok: false, reason: "OIDC token is not yet valid (nbf)" };
+      }
+
+      const authorizeSession =
+        verifyOptions?.authorizeSession ?? defaultAuthorizeSession;
+      if (allowedTeamIds === null && authorizeSession === undefined) {
+        return {
+          ok: false,
+          reason: "no team allowlist or session authorizer available for JWKS gating",
+        };
+      }
+      if (authorizeSession !== undefined) {
+        const unverifiedKey: ScbSandboxSessionKey = {
+          teamId,
+          projectId,
+          sessionId: sandboxId,
+        };
+        const authorized = await authorizeSession(unverifiedKey);
+        if (!authorized) {
+          return {
+            ok: false,
+            code: "session_unauthorized",
+            reason: "session is not authorized prior to JWKS retrieval",
+          };
+        }
       }
 
       // Fetch JWKS (refreshing once if kid is missing from cache).

@@ -68,29 +68,102 @@ export type VerifiedSandboxOidcClaims = {
   readonly nbf?: number;
 };
 
+export type OidcVerifyErrorCode =
+  | "oidc_unauthorized"
+  | "session_unauthorized";
+
 export type OidcVerifyResult =
   | { readonly ok: true; readonly claims: VerifiedSandboxOidcClaims }
-  | { readonly ok: false; readonly reason: string };
+  | {
+      readonly ok: false;
+      readonly reason: string;
+      readonly code?: OidcVerifyErrorCode;
+    };
+
+export type SandboxOidcVerifyOptions = {
+  /**
+   * Optional per-call pre-JWKS authorization gate (e.g. checking `grantStore`
+   * membership before fetching team JWKS in multi-tenant mode).
+   */
+  readonly authorizeSession?: (
+    unverified: ScbSandboxSessionKey,
+  ) => MaybePromise<boolean>;
+};
 
 export type SandboxOidcVerifier = {
-  verify(token: string): Promise<OidcVerifyResult>;
+  verify(
+    token: string,
+    options?: SandboxOidcVerifyOptions,
+  ): Promise<OidcVerifyResult>;
 };
 
 export type OidcVerifierOptions = {
   readonly forwardURL: string;
-  readonly allowedTeamIds: readonly string[];
+  /**
+   * Static allowlist of Vercel team IDs permitted to trigger JWKS retrieval.
+   * Required unless `authorizeSession` or `allowPerCallAuthorization: true` is configured.
+   */
+  readonly allowedTeamIds?: readonly string[];
   readonly allowedProjectIds?: readonly string[];
+  /**
+   * Pre-JWKS authorization gate invoked after JWT structure, issuer, audience,
+   * workload type, and timestamp checks pass, and before fetching team JWKS.
+   */
+  readonly authorizeSession?: (
+    unverified: ScbSandboxSessionKey,
+  ) => MaybePromise<boolean>;
+  /**
+   * Opt-in allowing callers (such as `handler.ts` in `tenantMode: "grant-store"`)
+   * to supply `authorizeSession` per `verify()` call. When `true` without
+   * `allowedTeamIds` or a default `authorizeSession`, `verify()` fails closed
+   * unless `options.authorizeSession` is passed on that call.
+   */
+  readonly allowPerCallAuthorization?: boolean;
   /** Defaults to `"https://oidc.vercel.com"`. */
   readonly oidcIssuerBaseUrl?: string;
   /** Allowed clock skew in seconds for `exp`/`nbf` checks. Defaults to `5`. */
   readonly clockSkewSec?: number;
   /** JWKS cache TTL in milliseconds. Defaults to `300_000` (5 minutes). */
   readonly jwksCacheTtlMs?: number;
+  /** Maximum number of teams retained in the LRU JWKS cache. Defaults to `512`. */
+  readonly maxJwksCacheEntries?: number;
   /** Optional custom `fetch` implementation for JWKS retrieval (e.g. tests). */
   readonly jwksFetch?: typeof fetch;
   /** Optional clock provider in epoch milliseconds (defaults to `Date.now`). */
   readonly nowMs?: () => number;
 };
+
+export type VercelSandboxTenantMode = "allowlist" | "grant-store";
+
+export type ScbProxyRequestStage =
+  | "envelope"
+  | "oidc"
+  | "session"
+  | "evaluate"
+  | "policy"
+  | "upstream"
+  | "store";
+
+/**
+ * Secret-free request completion summary aligned with SCB v0.1 §8.2(1).
+ * Never contains raw credentials, substituted headers, paths, or query values.
+ */
+export type ScbProxyRequestSummary = {
+  readonly action: "forward" | "reject";
+  readonly stage: ScbProxyRequestStage;
+  readonly status: number;
+  readonly method: string;
+  readonly host?: string;
+  readonly port?: number;
+  readonly sessionKey?: ScbSandboxSessionKey;
+  readonly matchedGrantIds: readonly string[];
+  readonly errorCode?: string;
+  readonly durationMs: number;
+};
+
+export type ProxyRequestCompleteHook = (
+  summary: ScbProxyRequestSummary,
+) => void;
 
 export type UpstreamNodeRequest = {
   readonly method: string;
@@ -162,7 +235,14 @@ export type AuthorizeMatchedRequestHook = (
 
 export type VercelSandboxProxyCommonOptions = {
   readonly forwardURL: string;
-  readonly allowedTeamIds: readonly string[];
+  /**
+   * Tenant admission mode for OIDC JWKS verification:
+   * - `"allowlist"` (default): requires a non-empty `allowedTeamIds` allowlist.
+   * - `"grant-store"`: multi-tenant mode that requires an active `(teamId, projectId, sessionId)`
+   *   entry in `grantStore` before fetching team JWKS (requires `onUnknownSession: "deny"`).
+   */
+  readonly tenantMode?: VercelSandboxTenantMode;
+  readonly allowedTeamIds?: readonly string[];
   readonly allowedProjectIds?: readonly string[];
   readonly grantStore: ScbSessionGrantStore;
   /** Behavior when `grantStore.getSessionState` returns `null`. Defaults to `"deny"`. */
@@ -175,11 +255,17 @@ export type VercelSandboxProxyCommonOptions = {
    * (`matchedGrantIds.length > 0`), before forwarding upstream.
    */
   readonly authorizeMatchedRequest?: AuthorizeMatchedRequestHook;
+  /**
+   * Optional secret-free telemetry hook invoked on every handled request
+   * (forward or reject) with stage, HTTP status, matched grant IDs, and error code.
+   */
+  readonly onRequestComplete?: ProxyRequestCompleteHook;
   /** Optional pre-built OIDC verifier (overrides `oidcIssuerBaseUrl` / `jwksFetch`). */
   readonly oidcVerifier?: SandboxOidcVerifier;
   readonly oidcIssuerBaseUrl?: string;
   readonly clockSkewSec?: number;
   readonly jwksCacheTtlMs?: number;
+  readonly maxJwksCacheEntries?: number;
   readonly jwksFetch?: typeof fetch;
   readonly nowMs?: () => number;
 };

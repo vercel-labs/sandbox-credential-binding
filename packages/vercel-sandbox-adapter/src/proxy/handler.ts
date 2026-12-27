@@ -645,6 +645,7 @@ async function evaluateForwardedRequest(
     };
   }
 
+  let finalDecision = decision;
   let outPath = decision.path;
 
   if (options.authorizeMatchedRequest && decision.matchedGrantIds.length > 0) {
@@ -698,6 +699,12 @@ async function evaluateForwardedRequest(
         extensions,
       });
     }
+    // Freeze an independent snapshot before invoking the async hook so in-place
+    // mutations by a mutable grantStore cannot disguise authorization drift.
+    const preHookSnapshot = JSON.stringify({
+      matchedGrantIds: decision.matchedGrantIds,
+      matchedGrants,
+    });
 
     let hookDecision: AuthorizeMatchedRequestDecision;
     try {
@@ -804,16 +811,116 @@ async function evaluateForwardedRequest(
         matchedGrantIds: decision.matchedGrantIds,
       };
     }
+
+    // Re-read grantStore and re-evaluate after the async hook completes so a
+    // guest that delays body streaming across a concurrent revocation, expiry,
+    // or session deletion cannot release pre-hook substituted credentials.
+    const postHookState = await options.grantStore.getSessionState(sessionKey);
+    if (
+      postHookState === null ||
+      (postHookState.expectedSandboxName !== undefined &&
+        verified.claims.sandbox_name !== postHookState.expectedSandboxName)
+    ) {
+      return {
+        ok: false,
+        stage: "session",
+        status: 403,
+        error: "scb_session_unauthorized",
+        host: envelope.host,
+        port: envelope.port,
+        sessionKey,
+        matchedGrantIds: [],
+      };
+    }
+
+    const postHookNowMs = options.nowMs ? options.nowMs() : Date.now();
+    const postHookDecision = evaluateScbHttpRequest(
+      {
+        method,
+        scheme: envelope.scheme,
+        host: envelope.host,
+        port: envelope.port,
+        rawPath: envelope.rawPath,
+        rawHeaders: envelope.guestHeaders,
+      },
+      postHookState,
+      {
+        nowMs: postHookNowMs,
+        capabilities: options.capabilities ?? DEFAULT_EVALUATOR_CAPABILITIES,
+      },
+    );
+    if (postHookDecision.action === "reject") {
+      return {
+        ok: false,
+        stage: "evaluate",
+        status: postHookDecision.status,
+        error: postHookDecision.error,
+        host: envelope.host,
+        port: envelope.port,
+        sessionKey,
+        matchedGrantIds: [],
+      };
+    }
+
+    const postGrantById = new Map(
+      postHookState.grants.map((grant) => [grant.grant_id, grant] as const),
+    );
+    const postMatchedGrants: ScbMatchedGrantMetadata[] = [];
+    for (const grantId of postHookDecision.matchedGrantIds) {
+      const grant = postGrantById.get(grantId);
+      if (!grant) {
+        continue;
+      }
+      const extensions: Record<`x-${string}`, unknown> = {};
+      for (const [k, v] of Object.entries(grant)) {
+        if (k.startsWith("x-")) {
+          extensions[k as `x-${string}`] = v;
+        }
+      }
+      postMatchedGrants.push({
+        grantId: grant.grant_id,
+        profileId: grant.profile.id,
+        mode: grant.mode ?? "placeholder",
+        expiresAt: grant.expires_at,
+        profile: grant.profile,
+        extensions,
+      });
+    }
+    const postHookSnapshot = JSON.stringify({
+      matchedGrantIds: postHookDecision.matchedGrantIds,
+      matchedGrants: postMatchedGrants,
+    });
+    if (postHookSnapshot !== preHookSnapshot) {
+      return {
+        ok: false,
+        stage: "policy",
+        status: 403,
+        error: "scb_grant_conflict",
+        host: postHookDecision.host,
+        port: postHookDecision.port,
+        sessionKey,
+        matchedGrantIds: postHookDecision.matchedGrantIds,
+      };
+    }
+
+    finalDecision = postHookDecision;
+    const postQIdx = postHookDecision.path.indexOf("?");
+    const postQuery =
+      postQIdx === -1 ? null : postHookDecision.path.slice(postQIdx + 1);
+    outPath =
+      postQuery === null
+        ? canonical.canonicalPath
+        : `${canonical.canonicalPath}?${postQuery}`;
   }
 
   return {
     ok: true,
-    host: decision.host,
-    port: decision.port,
+    host: finalDecision.host,
+    port: finalDecision.port,
     path: outPath,
-    headers: decision.headers,
+    headers: finalDecision.headers,
     sessionKey,
-    matchedGrantIds: decision.matchedGrantIds,
+    matchedGrantIds: finalDecision.matchedGrantIds,
   };
 }
 

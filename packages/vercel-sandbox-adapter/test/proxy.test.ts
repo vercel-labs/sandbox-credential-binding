@@ -2379,6 +2379,46 @@ describe("authorizeMatchedRequest (pluggable provider-agnostic L7 policy hook)",
     assert.deepEqual(await raceRes.json(), { error: "scb_grant_revoked" });
     assert.equal(raceForwarded, false);
 
+    // 5b. Concurrent SCB-09 revocation or session deletion while authorizeMatchedRequest
+    //     awaits readBody() fails closed and never dispatches pre-hook substituted credentials.
+    const hookRaceStore = createInMemorySessionGrantStore();
+    hookRaceStore.putSessionGrants(raceKey, [makeBearerGrant("secret_revoked_during_hook")]);
+    let hookRaceForwarded = false;
+    const hookRaceHandler = createVercelSandboxFetchHandler({
+      forwardURL: FORWARD_URL,
+      tenantMode: "grant-store",
+      grantStore: hookRaceStore,
+      nowMs: () => NOW_MS,
+      jwksFetch: async () =>
+        new Response(JSON.stringify({ keys: [keyAlpha.jwk] }), { status: 200 }),
+      authorizeMatchedRequest: async (ctx) => {
+        await ctx.readBody(256);
+        // Simulate grant revocation completing while the body policy hook was awaiting.
+        hookRaceStore.revokeSessionGrant(raceKey, "gr-bearer");
+        return { allow: true };
+      },
+      upstreamFetch: async () => {
+        hookRaceForwarded = true;
+        return new Response("must not forward", { status: 200 });
+      },
+    });
+    const hookRaceRes = await hookRaceHandler(
+      new Request(FORWARD_URL, {
+        method: "POST",
+        headers: {
+          "vercel-sandbox-oidc-token": alphaJwt,
+          "vercel-forwarded-host": "api.example.test",
+          "vercel-forwarded-scheme": "https",
+          "vercel-forwarded-path": "/v1/items",
+          authorization: "Bearer scb_ph_v1_proxyBearerTestPlaceholder01",
+        },
+        body: JSON.stringify({ op: "write" }),
+      }),
+    );
+    assert.equal(hookRaceRes.status, 403);
+    assert.deepEqual(await hookRaceRes.json(), { error: "scb_grant_revoked" });
+    assert.equal(hookRaceForwarded, false);
+
     // 6. Custom oidcVerifier whose verified claims differ from unverifiedKey reads fresh state for verified claims.
     const mismatchedHandler = createVercelSandboxFetchHandler({
       forwardURL: FORWARD_URL,

@@ -2,7 +2,7 @@
 
 import { Check, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
 import Link from "next/link";
-import { useState } from "react";
+import { type KeyboardEvent, useId, useRef, useState } from "react";
 import { JsonView } from "@/components/json/json-view";
 
 type ProvenanceTier = "command" | "pipeline" | "host";
@@ -237,27 +237,50 @@ const tierMeta: Record<ProvenanceTier, { label: string; badgeClass: string; rowC
 
 export const AsecShellInspector = () => {
   const [activeId, setActiveId] = useState<string>("pipestatus");
+  const baseId = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const scenario = scenarios.find((s) => s.id === activeId) ?? scenarios[0];
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % scenarios.length;
+    else if (event.key === "ArrowLeft")
+      nextIndex = (index - 1 + scenarios.length) % scenarios.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = scenarios.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setActiveId(scenarios[nextIndex].id);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
   return (
     <div className="not-prose @container my-6 border border-gray-alpha-400 bg-background-100 leading-normal">
       <div
+        aria-label="Shell invocation provenance scenarios"
         className="flex flex-wrap items-center gap-1 border-b border-gray-alpha-300 bg-background-200 px-3 py-2"
         role="tablist"
       >
-        {scenarios.map((s) => {
+        {scenarios.map((s, idx) => {
           const selected = s.id === scenario.id;
           return (
             <button
+              aria-controls={`${baseId}-panel`}
               aria-selected={selected}
               className={`cursor-pointer px-2.5 py-1.5 font-mono text-xs leading-4 whitespace-nowrap transition-colors ${
                 selected
                   ? "bg-gray-1000 text-background-100"
                   : "text-gray-900 hover:bg-gray-alpha-200 hover:text-gray-1000"
               }`}
+              id={`${baseId}-tab-${s.id}`}
               key={s.id}
               onClick={() => setActiveId(s.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, idx)}
+              ref={(node) => {
+                tabRefs.current[idx] = node;
+              }}
               role="tab"
+              tabIndex={selected ? 0 : -1}
               type="button"
             >
               {s.shortLabel}
@@ -266,113 +289,115 @@ export const AsecShellInspector = () => {
         })}
       </div>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-alpha-300 px-4 py-2.5 text-xs">
-        <p className="m-0 max-w-2xl text-pretty text-gray-900">{scenario.summary}</p>
-        <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px]">
-          <span className="bg-gray-alpha-200 px-1.5 py-0.5 text-gray-1000">
-            {scenario.capability}
-          </span>
-          {scenario.vectors.map((vec) => (
-            <Link
-              className="border border-gray-alpha-400 px-1.5 py-0.5 text-gray-1000 no-underline hover:bg-gray-alpha-200"
-              href={`/docs/asec/conformance#${vec}`}
-              key={vec}
-            >
-              {vec}
-            </Link>
-          ))}
-        </div>
-      </div>
-
-      <div className="grid divide-y divide-gray-alpha-300 @[640px]:grid-cols-2 @[640px]:divide-x @[640px]:divide-y-0">
-        <div className="min-w-0 space-y-4 p-4">
-          <div>
-            <div className="flex items-center gap-1.5 font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
-              <Terminal className="size-3.5 shrink-0" />
-              <span>Agent Tool Call (Verbatim Input)</span>
-            </div>
-            <div className="mt-2 border border-gray-alpha-300 bg-background-100">
-              <JsonView
-                identity={`shell-inspector-input-${scenario.id}`}
-                label={null}
-                value={scenario.input}
-              />
-            </div>
+      <div aria-labelledby={`${baseId}-tab-${scenario.id}`} id={`${baseId}-panel`} role="tabpanel">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-alpha-300 px-4 py-2.5 text-xs">
+          <p className="m-0 max-w-2xl text-pretty text-gray-900">{scenario.summary}</p>
+          <div className="flex shrink-0 flex-wrap items-center gap-1.5 font-mono text-[11px]">
+            <span className="bg-gray-alpha-200 px-1.5 py-0.5 text-gray-1000">
+              {scenario.capability}
+            </span>
+            {scenario.vectors.map((vec) => (
+              <Link
+                className="border border-gray-alpha-400 px-1.5 py-0.5 text-gray-1000 no-underline hover:bg-gray-alpha-200"
+                href={`/docs/asec/conformance#${vec}`}
+                key={vec}
+              >
+                {vec}
+              </Link>
+            ))}
           </div>
+        </div>
 
-          <div>
-            <div className="font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
-              Host Launcher &amp; Layer 1 Pipeline
+        <div className="grid divide-y divide-gray-alpha-300 @[640px]:grid-cols-2 @[640px]:divide-x @[640px]:divide-y-0">
+          <div className="min-w-0 space-y-4 p-4">
+            <div>
+              <div className="flex items-center gap-1.5 font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
+                <Terminal className="size-3.5 shrink-0" />
+                <span>Agent Tool Call (Verbatim Input)</span>
+              </div>
+              <div className="mt-2 border border-gray-alpha-300 bg-background-100">
+                <JsonView
+                  identity={`shell-inspector-input-${scenario.id}`}
+                  label={null}
+                  value={scenario.input}
+                />
+              </div>
             </div>
-            <div className="mt-2 divide-y divide-gray-alpha-300 border border-gray-alpha-300 font-mono text-[11px] leading-4">
-              {scenario.launcherSteps.map((step) => (
-                <div
-                  className="flex items-start gap-2.5 bg-background-100 px-3 py-2"
-                  key={step.label}
-                >
-                  <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-green-200 text-green-900">
-                    <Check className="size-3" />
-                  </span>
-                  <div className="min-w-0">
-                    <div className="font-semibold text-gray-1000">{step.label}</div>
-                    <div className="text-[10px] leading-4 text-pretty text-gray-900">
-                      {step.detail}
+
+            <div>
+              <div className="font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
+                Host Launcher &amp; Layer 1 Pipeline
+              </div>
+              <div className="mt-2 divide-y divide-gray-alpha-300 border border-gray-alpha-300 font-mono text-[11px] leading-4">
+                {scenario.launcherSteps.map((step) => (
+                  <div
+                    className="flex items-start gap-2.5 bg-background-100 px-3 py-2"
+                    key={step.label}
+                  >
+                    <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-green-200 text-green-900">
+                      <Check className="size-3" />
+                    </span>
+                    <div className="min-w-0">
+                      <div className="font-semibold text-gray-1000">{step.label}</div>
+                      <div className="text-[10px] leading-4 text-pretty text-gray-900">
+                        {step.detail}
+                      </div>
                     </div>
                   </div>
-                </div>
-              ))}
+                ))}
+              </div>
             </div>
           </div>
-        </div>
 
-        <div className="min-w-0 space-y-4 bg-background-200/50 p-4">
-          <div>
-            <div className="flex items-center justify-between gap-2 font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
-              <span>Rendered Tool Output (Three-Tier Provenance)</span>
-              <span>§6.8</span>
-            </div>
-            <div className="mt-2 divide-y divide-gray-alpha-300 border border-gray-alpha-300 font-mono text-[11px] leading-5">
-              {scenario.outputLines.map((line, i) => {
-                const meta = tierMeta[line.tier];
-                return (
-                  <div className={`px-3 py-2 ${meta.rowClass}`} key={`${line.tier}-${i}`}>
-                    <div className="mb-1">
-                      <span
-                        className={`inline-block px-1.5 py-0.5 text-[9px] leading-3 font-semibold uppercase ${meta.badgeClass}`}
-                      >
-                        {meta.label}
-                      </span>
+          <div className="min-w-0 space-y-4 bg-background-200/50 p-4">
+            <div>
+              <div className="flex items-center justify-between gap-2 font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
+                <span>Rendered Tool Output (Three-Tier Provenance)</span>
+                <span>§6.8</span>
+              </div>
+              <div className="mt-2 divide-y divide-gray-alpha-300 border border-gray-alpha-300 font-mono text-[11px] leading-5">
+                {scenario.outputLines.map((line, i) => {
+                  const meta = tierMeta[line.tier];
+                  return (
+                    <div className={`px-3 py-2 ${meta.rowClass}`} key={`${line.tier}-${i}`}>
+                      <div className="mb-1">
+                        <span
+                          className={`inline-block px-1.5 py-0.5 text-[9px] leading-3 font-semibold uppercase ${meta.badgeClass}`}
+                        >
+                          {meta.label}
+                        </span>
+                      </div>
+                      <div className="break-words whitespace-pre-wrap">{line.text}</div>
                     </div>
-                    <div className="break-words whitespace-pre-wrap">{line.text}</div>
-                  </div>
-                );
-              })}
+                  );
+                })}
+              </div>
             </div>
-          </div>
 
-          <div>
-            <div className="flex items-center gap-1.5 font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
-              {scenario.id === "spoof" ? (
-                <ShieldAlert className="size-3.5 shrink-0 text-amber-900" />
-              ) : (
-                <ShieldCheck className="size-3.5 shrink-0 text-green-900" />
-              )}
-              <span>Trusted Internal Execution Metadata</span>
-            </div>
-            <div className="mt-2 grid grid-cols-2 gap-px border border-gray-alpha-300 bg-gray-alpha-300 font-mono text-[11px] leading-4">
-              {Object.entries(scenario.metadata).map(([k, v]) => (
-                <div className="bg-background-100 px-2.5 py-1.5" key={k}>
-                  <div className="text-[9px] text-gray-900">{k}</div>
-                  <div className="font-semibold text-gray-1000">{String(v)}</div>
-                </div>
-              ))}
+            <div>
+              <div className="flex items-center gap-1.5 font-mono text-[10px] leading-4 font-semibold tracking-wider text-gray-900 uppercase">
+                {scenario.id === "spoof" ? (
+                  <ShieldAlert className="size-3.5 shrink-0 text-amber-900" />
+                ) : (
+                  <ShieldCheck className="size-3.5 shrink-0 text-green-900" />
+                )}
+                <span>Trusted Internal Execution Metadata</span>
+              </div>
+              <div className="mt-2 grid grid-cols-2 gap-px border border-gray-alpha-300 bg-gray-alpha-300 font-mono text-[11px] leading-4">
+                {Object.entries(scenario.metadata).map(([k, v]) => (
+                  <div className="bg-background-100 px-2.5 py-1.5" key={k}>
+                    <div className="text-[9px] text-gray-900">{k}</div>
+                    <div className="font-semibold text-gray-1000">{String(v)}</div>
+                  </div>
+                ))}
+              </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <div className="border-t border-gray-alpha-300 bg-background-200 px-4 py-2.5 font-mono text-[11px] leading-4 text-gray-900">
-        <strong className="text-gray-1000">Invariant:</strong> {scenario.invariant}
+        <div className="border-t border-gray-alpha-300 bg-background-200 px-4 py-2.5 font-mono text-[11px] leading-4 text-gray-900">
+          <strong className="text-gray-1000">Invariant:</strong> {scenario.invariant}
+        </div>
       </div>
     </div>
   );

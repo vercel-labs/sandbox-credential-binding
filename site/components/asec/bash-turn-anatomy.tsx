@@ -1,7 +1,7 @@
 "use client";
 
 import { ArrowRight, BookOpen, Check, Globe, ShieldCheck, Terminal, Wrench } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { JsonView } from "@/components/json/json-view";
 import { Mono } from "./inline-code";
 
@@ -268,7 +268,21 @@ const stationIcons = {
 
 export const BashTurnAnatomy = () => {
   const [activeId, setActiveId] = useState<string>("edge");
+  const baseId = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const active = stations.find((s) => s.id === activeId) ?? stations[0];
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % stations.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + stations.length) % stations.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = stations.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setActiveId(stations[nextIndex].id);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
   return (
     <div className="not-prose @container my-8 border border-gray-alpha-400 bg-background-100 leading-normal">
@@ -284,6 +298,7 @@ export const BashTurnAnatomy = () => {
 
       {/* 5-station horizontal journey strip */}
       <div
+        aria-label="Boundaries in a single bash turn"
         className="grid grid-cols-1 divide-y divide-gray-alpha-300 border-b border-gray-alpha-300 @[540px]:grid-cols-5 @[540px]:divide-x @[540px]:divide-y-0"
         role="tablist"
       >
@@ -294,6 +309,7 @@ export const BashTurnAnatomy = () => {
 
           return (
             <button
+              aria-controls={`${baseId}-panel`}
               aria-selected={selected}
               className={`group relative flex cursor-pointer flex-col items-start justify-start gap-1 p-3 text-left transition-colors ${
                 selected
@@ -304,9 +320,15 @@ export const BashTurnAnatomy = () => {
                     ? "bg-green-100/60 text-gray-1000 hover:bg-green-100"
                     : "bg-background-100 text-gray-1000 hover:bg-background-200"
               }`}
+              id={`${baseId}-tab-${station.id}`}
               key={station.id}
               onClick={() => setActiveId(station.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, idx)}
+              ref={(node) => {
+                tabRefs.current[idx] = node;
+              }}
               role="tab"
+              tabIndex={selected ? 0 : -1}
               type="button"
             >
               <div className="flex w-full items-center justify-between gap-1 font-mono text-[10px] leading-4">
@@ -332,7 +354,12 @@ export const BashTurnAnatomy = () => {
       </div>
 
       {/* Focused station detail */}
-      <div className="grid divide-y divide-gray-alpha-300 @[600px]:grid-cols-[minmax(0,0.92fr)_minmax(0,1.15fr)] @[600px]:divide-x @[600px]:divide-y-0">
+      <div
+        aria-labelledby={`${baseId}-tab-${active.id}`}
+        className="grid divide-y divide-gray-alpha-300 @[600px]:grid-cols-[minmax(0,0.92fr)_minmax(0,1.15fr)] @[600px]:divide-x @[600px]:divide-y-0"
+        id={`${baseId}-panel`}
+        role="tabpanel"
+      >
         {/* Left: Plain-English explanation */}
         <div className="flex min-w-0 flex-col justify-between p-5">
           <div>

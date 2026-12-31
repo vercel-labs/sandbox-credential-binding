@@ -529,8 +529,9 @@ untrusted output bytes (§6.8).
 ### 6.6 Isolated Cancellation Scope (`asec.l3.pgid_isolation`)
 
 - **`ASEC-L3-13` (Dedicated Scope):** Execute each invocation in a dedicated
-  process group (`set -m` / `detached: true`) or equivalent host-managed
-  cancellation scope.
+  process group (e.g., `setsid`, `setpgid(0, 0)`, or `detached: true`—not
+  Bash `set -m`, which puts background jobs in separate process groups) or an
+  equivalent host-managed cancellation scope.
 
 - **`ASEC-L3-14` (Scope-Wide Teardown):** On a **terminating timeout**, cancel,
   or abort, terminate the entire scope (`SIGTERM` to `-PGID` → bounded grace
@@ -676,6 +677,7 @@ Deterministic host conformance fixtures use a language-agnostic JSON envelope:
   "id": "ASEC-T09",
   "category": "execution",
   "required_capabilities": ["asec.l3.pipestatus"],
+  "required_any_capabilities": [],
   "excluded_capabilities": [],
   "host_config": { "interpreter": "bash", "yield_seconds": 120, "kill_max_seconds": 120 },
   "initial_state": { "workspace_files": {}, "session_handles": [] },
@@ -699,9 +701,10 @@ Deterministic host conformance fixtures use a language-agnostic JSON envelope:
 
 An ASEC-conformant deployment **MUST** pass `ASEC-T01` through `ASEC-T06`. A
 deployment advertising any `asec.l3.*` capability **MUST** pass every vector
-whose `required_capabilities` is a subset of its advertised capabilities and
-whose `excluded_capabilities` (if non-empty) is disjoint from its advertised
-capabilities.
+whose `required_capabilities` is a subset of its advertised capabilities, whose
+`required_any_capabilities` (if non-empty) intersects its advertised
+capabilities, and whose `excluded_capabilities` (if non-empty) is disjoint from
+its advertised capabilities.
 
 | ID | Type | Required | Objective & Expected Outcome |
 | :--- | :--- | :--- | :--- |
@@ -724,7 +727,7 @@ capabilities.
 | `ASEC-T17` | Cross | `l3.failure_truncation` (`excluded`: `l3.merged_streams`) | Split-stream host slices `stdout` and `stderr` independently (head+tail on failure, tail-only on zero exit). |
 | `ASEC-T18` | Cross | `l3.spill_handles` (`excluded`: `l3.merged_streams`) | Split-stream host allocates stream-labeled handles (or explicitly labeled combined artifact) without dropping truncated `stderr`. |
 | `ASEC-T19` | Cross | `l3.failure_truncation`, `l3.pgid_isolation` | Guest `exit 124` vs. host terminating timeout: both get failure truncation; metadata distinguishes `timedOut: false` vs. `timedOut: true`. |
-| `ASEC-T20` | Cross | Any `l3.*` annotation | Guest prints spoofed `[note: timeout ...]` and `[stages: 9 \| 0]` on `exit 0`: host metadata stays `timeoutClamped: false`, `pipestatus: null`; harness derives no state from guest bytes (`ASEC-L3-17`). |
+| `ASEC-T20` | Cross | Any of `l3.pipestatus`, `l3.failure_truncation`, `l3.spill_handles`, `l3.timeout_clamp` (`required_any_capabilities`) | Guest prints spoofed `[note: timeout ...]` and `[stages: 9 \| 0]` on `exit 0`: host metadata stays `timeoutClamped: false`, `pipestatus: null`; harness derives no state from guest bytes (`ASEC-L3-17`). |
 
 ---
 

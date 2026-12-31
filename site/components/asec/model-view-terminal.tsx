@@ -1,7 +1,7 @@
 "use client";
 
 import { AlertTriangle, Check, Terminal, X } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { Mono } from "./inline-code";
 
 interface TerminalMoment {
@@ -154,28 +154,50 @@ Test Files  1 failed | 41 passed (42)
 
 export const ModelViewTerminal = () => {
   const [activeId, setActiveId] = useState<string>("truncation");
+  const baseId = useId();
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
   const active = moments.find((m) => m.id === activeId) ?? moments[0];
+
+  const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
+    let nextIndex: number | null = null;
+    if (event.key === "ArrowRight") nextIndex = (index + 1) % moments.length;
+    else if (event.key === "ArrowLeft") nextIndex = (index - 1 + moments.length) % moments.length;
+    else if (event.key === "Home") nextIndex = 0;
+    else if (event.key === "End") nextIndex = moments.length - 1;
+    if (nextIndex === null) return;
+    event.preventDefault();
+    setActiveId(moments[nextIndex].id);
+    tabRefs.current[nextIndex]?.focus();
+  };
 
   return (
     <div className="not-prose @container my-8 border border-gray-alpha-400 bg-background-100 leading-normal">
       {/* Top tab strip */}
       <div
+        aria-label="Shell behavior scenarios"
         className="flex flex-wrap items-center gap-1 border-b border-gray-alpha-300 bg-background-200 px-3 py-2"
         role="tablist"
       >
-        {moments.map((m) => {
+        {moments.map((m, idx) => {
           const selected = m.id === active.id;
           return (
             <button
+              aria-controls={`${baseId}-panel`}
               aria-selected={selected}
               className={`inline-flex cursor-pointer items-center gap-2 px-2.5 py-1.5 font-mono text-xs leading-4 whitespace-nowrap transition-colors ${
                 selected
                   ? "bg-gray-1000 text-background-100"
                   : "text-gray-900 hover:bg-gray-alpha-200 hover:text-gray-1000"
               }`}
+              id={`${baseId}-tab-${m.id}`}
               key={m.id}
               onClick={() => setActiveId(m.id)}
+              onKeyDown={(event) => handleTabKeyDown(event, idx)}
+              ref={(node) => {
+                tabRefs.current[idx] = node;
+              }}
               role="tab"
+              tabIndex={selected ? 0 : -1}
               type="button"
             >
               <span className="opacity-60">{m.num}</span>
@@ -185,74 +207,76 @@ export const ModelViewTerminal = () => {
         })}
       </div>
 
-      {/* Situation bar */}
-      <div className="border-b border-gray-alpha-300 px-4 py-2.5 text-xs text-gray-900">
-        <strong className="font-semibold text-gray-1000">Situation:</strong> {active.situation}
-      </div>
-
-      {/* Side-by-side terminal comparison */}
-      <div className="grid divide-y divide-gray-alpha-300 @[600px]:grid-cols-2 @[600px]:divide-x @[600px]:divide-y-0">
-        {/* Left: Naive shell */}
-        <div className="flex min-w-0 flex-col justify-between bg-red-100/25 p-4">
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-4 font-semibold tracking-wider text-red-900 uppercase">
-                <AlertTriangle className="size-3.5 shrink-0" />
-                <span>Naive Shell · {active.naiveTitle}</span>
-              </span>
-              <span className="bg-red-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-semibold text-red-1000">
-                {active.naiveExit}
-              </span>
-            </div>
-
-            <pre className="scb-no-scrollbar mt-3 overflow-x-auto border border-gray-alpha-300 bg-background-200 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
-              <code>{active.naiveCommand}</code>
-            </pre>
-
-            <pre className="scb-no-scrollbar mt-2 overflow-x-auto border border-red-300 bg-background-100 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
-              <code>{active.naiveOutput}</code>
-            </pre>
-          </div>
-
-          <div className="mt-3 flex items-start gap-2 border-t border-gray-alpha-300 pt-2.5 text-xs leading-5 text-gray-900">
-            <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-red-200 text-red-900">
-              <X className="size-3" />
-            </span>
-            <p className="m-0 text-pretty">
-              <strong className="text-gray-1000">Next turn:</strong> {active.naiveNextTurn}
-            </p>
-          </div>
+      <div aria-labelledby={`${baseId}-tab-${active.id}`} id={`${baseId}-panel`} role="tabpanel">
+        {/* Situation bar */}
+        <div className="border-b border-gray-alpha-300 px-4 py-2.5 text-xs text-gray-900">
+          <strong className="font-semibold text-gray-1000">Situation:</strong> {active.situation}
         </div>
 
-        {/* Right: ASEC defaults */}
-        <div className="flex min-w-0 flex-col justify-between bg-green-100/25 p-4">
-          <div>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-4 font-semibold tracking-wider text-green-900 uppercase">
-                <Terminal className="size-3.5 shrink-0" />
-                <span>With ASEC · {active.asecTitle}</span>
-              </span>
-              <span className="bg-green-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-semibold text-green-1000">
-                {active.asecExit}
-              </span>
+        {/* Side-by-side terminal comparison */}
+        <div className="grid divide-y divide-gray-alpha-300 @[600px]:grid-cols-2 @[600px]:divide-x @[600px]:divide-y-0">
+          {/* Left: Naive shell */}
+          <div className="flex min-w-0 flex-col justify-between bg-red-100/25 p-4">
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-4 font-semibold tracking-wider text-red-900 uppercase">
+                  <AlertTriangle className="size-3.5 shrink-0" />
+                  <span>Naive Shell · {active.naiveTitle}</span>
+                </span>
+                <span className="bg-red-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-semibold text-red-1000">
+                  {active.naiveExit}
+                </span>
+              </div>
+
+              <pre className="scb-no-scrollbar mt-3 overflow-x-auto border border-gray-alpha-300 bg-background-200 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
+                <code>{active.naiveCommand}</code>
+              </pre>
+
+              <pre className="scb-no-scrollbar mt-2 overflow-x-auto border border-red-300 bg-background-100 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
+                <code>{active.naiveOutput}</code>
+              </pre>
             </div>
 
-            <pre className="scb-no-scrollbar mt-3 overflow-x-auto border border-gray-alpha-300 bg-background-200 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
-              <code>{active.asecCommand}</code>
-            </pre>
-
-            <pre className="scb-no-scrollbar mt-2 overflow-x-auto border border-green-400 bg-background-100 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
-              <code>{active.asecOutput}</code>
-            </pre>
+            <div className="mt-3 flex items-start gap-2 border-t border-gray-alpha-300 pt-2.5 text-xs leading-5 text-gray-900">
+              <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-red-200 text-red-900">
+                <X className="size-3" />
+              </span>
+              <p className="m-0 text-pretty">
+                <strong className="text-gray-1000">Next turn:</strong> {active.naiveNextTurn}
+              </p>
+            </div>
           </div>
 
-          <div className="mt-3 flex items-start gap-2 border-t border-gray-alpha-300 pt-2.5 text-xs leading-5 text-gray-900">
-            <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-green-200 text-green-900">
-              <Check className="size-3" />
-            </span>
-            <p className="m-0 text-pretty">
-              <strong className="text-gray-1000">Next turn:</strong> {active.asecNextTurn}
-            </p>
+          {/* Right: ASEC defaults */}
+          <div className="flex min-w-0 flex-col justify-between bg-green-100/25 p-4">
+            <div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] leading-4 font-semibold tracking-wider text-green-900 uppercase">
+                  <Terminal className="size-3.5 shrink-0" />
+                  <span>With ASEC · {active.asecTitle}</span>
+                </span>
+                <span className="bg-green-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-semibold text-green-1000">
+                  {active.asecExit}
+                </span>
+              </div>
+
+              <pre className="scb-no-scrollbar mt-3 overflow-x-auto border border-gray-alpha-300 bg-background-200 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
+                <code>{active.asecCommand}</code>
+              </pre>
+
+              <pre className="scb-no-scrollbar mt-2 overflow-x-auto border border-green-400 bg-background-100 p-3 font-mono text-[11px] leading-5 whitespace-pre text-gray-1000">
+                <code>{active.asecOutput}</code>
+              </pre>
+            </div>
+
+            <div className="mt-3 flex items-start gap-2 border-t border-gray-alpha-300 pt-2.5 text-xs leading-5 text-gray-900">
+              <span className="mt-0.5 inline-flex size-4 shrink-0 items-center justify-center bg-green-200 text-green-900">
+                <Check className="size-3" />
+              </span>
+              <p className="m-0 text-pretty">
+                <strong className="text-gray-1000">Next turn:</strong> {active.asecNextTurn}
+              </p>
+            </div>
           </div>
         </div>
       </div>

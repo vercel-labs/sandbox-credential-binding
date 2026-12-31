@@ -51,6 +51,10 @@ The idea is simple, but the wire details are easy to get wrong in subtle, incomp
   </Card>
 </Cards>
 
+## Companion specification
+
+[Agent Shell Execution Contract (ASEC) v0.1](/docs/asec) builds on SCB to specify how coding-agent harnesses expose plain `bash` safely and reliably without making shell command parsing responsible for authorization—separating external SCB enforcement (Layer 1), portable quoting guidance (Layer 2), and optional launcher ergonomics (Layer 3).
+
 ## Design proposals
 
 Extensions, session binders, and companion proxies built around SCB v0.1 live in the [RFCs index](/docs/rfcs), including [RFC 0002 (Vercel Sandbox `forwardURL` proxy)](/docs/rfcs/0002-vercel-sandbox-forward-proxy) (which supersedes the withdrawn [RFC 0001](/docs/rfcs/0001-vercel-sandbox-lowering)).

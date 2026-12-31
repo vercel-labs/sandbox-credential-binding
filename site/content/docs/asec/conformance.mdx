@@ -1,0 +1,55 @@
+---
+title: Conformance & Evaluation
+description: The 20 normative host conformance vectors (ASEC-T01 through ASEC-T20), fixture schema, and empirical guidance evaluation governance.
+---
+
+ASEC deliberately separates **deterministic host conformance** (reproducible protocol, schema, and execution checks any implementor can run in CI without an LLM) from **empirical guidance evaluation** (multi-model statistical governance for new revisions of `asec.guidance.v*` or default Layer 3 changes).
+
+- **Mandatory baseline (`ASEC-T01`–`ASEC-T06`):** Every ASEC-conformant deployment MUST pass the five Layer 1 vectors (composing directly with [SCB `0.1` vectors](/docs/conformance)) plus the Layer 2 guidance check.
+- **Advertised Layer 3 vectors (`ASEC-T07`–`ASEC-T16`):** A deployment advertising any `asec.l3.*` capability MUST pass every vector requiring that capability.
+- **Cross-capability & provenance vectors (`ASEC-T17`–`ASEC-T20`):** Verify split-stream hosts (`excluded_capabilities: ["asec.l3.merged_streams"]`), guest `exit 124` vs. host timeout separation, and immunity to spoofed guest annotations (`ASEC-L3-17`).
+
+> **v0.1-draft fixture status:** Unlike SCB `0.1`'s published JSON fixtures in `conformance/v0.1/`, `ASEC-T01` through `ASEC-T20` are currently normative vector specifications in `spec/asec-v0.1.md` §9.2. A machine-readable JSON fixture pack matching the §9.1 envelope below will be published alongside the first standalone conformance runner.
+
+## Normative host conformance matrix
+
+Filter by layer or capability (including cross-capability vectors that apply to that capability) and expand any vector to inspect its verification rule, required/excluded capabilities, and spec anchor:
+
+<AsecConformanceExplorer />
+
+## Declarative fixture anatomy
+
+Deterministic execution fixtures use a language-agnostic JSON envelope (`spec §9.1`) so hosts in TypeScript, Rust, Go, or Python can run the same suite:
+
+```json
+{
+  "id": "ASEC-T09",
+  "category": "execution",
+  "required_capabilities": ["asec.l3.pipestatus"],
+  "excluded_capabilities": [],
+  "host_config": { "interpreter": "bash", "yield_seconds": 120, "kill_max_seconds": 120 },
+  "initial_state": { "workspace_files": {}, "session_handles": [] },
+  "steps": [
+    {
+      "action": "invoke_bash",
+      "input": { "command": "(exit 2) | cat" },
+      "clock_advance_s": 0,
+      "expect": {
+        "result": { "status": "completed", "exitCode": 0 },
+        "metadata": { "pipestatus": [2, 0] },
+        "rendered_contains": ["[stages: 2 | 0]"],
+        "workspace_unchanged": true
+      }
+    }
+  ]
+}
+```
+
+## Empirical guidance governance (Appendix B)
+
+While host conformance is deterministic, proposing a new `asec.guidance.v*` revision or adding default shell parameters requires passing four empirical gates ([Spec Appendix B](/docs/asec/spec-v0.1#appendix-b-empirical-guidance-evaluation--release-governance-informative)):
+
+1. **Candidate hazard taxonomy (`ASEC-EVAL-01`):** Offline harness detectors flag `nested_interp_env_expansion`, `heredoc_delimiter_collision`, `shell_syntax_quoting_error`, and `leading_dash_positional` (excluding valid `<<<` here-strings) for fixture adjudication.
+2. **Task-fixture silent-corruption oracle (`ASEC-EVAL-02`):** Separately reports _corrupted successful writes_ (`exitCode === 0` with mutated bytes), _repaired writes_, and _final corrupt task artifacts_.
+3. **Predeclared non-inferiority gate (`ASEC-EVAL-03`):** Evaluates across at least one frontier model and two low-tier models (`k >= 3` replicates minimum), treating underpowered comparisons as _inconclusive_ rather than passing, with `0` Layer 1 security violations and `0` final silent corruptions as hard release gates.
+4. **Total input economics gate (`ASEC-EVAL-04`):** Measures mean total input tokens, dynamic input tokens, cache-adjusted spend, and cost per resolved trial—rejecting static Step-1 prompt or schema additions that fail to pay back in reliability or net session cost.

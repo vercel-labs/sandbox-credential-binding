@@ -19,7 +19,8 @@ use:
 
 ## Repository layout
 
-- [`spec/sandbox-credential-binding-v0.1.md`](spec/sandbox-credential-binding-v0.1.md) — Normative v0.1 draft specification.
+- [`spec/sandbox-credential-binding-v0.1.md`](spec/sandbox-credential-binding-v0.1.md) — Normative SCB v0.1 draft specification.
+- [`spec/asec-v0.1.md`](spec/asec-v0.1.md) — Companion Agent Shell Execution Contract (ASEC) v0.1 draft specification.
 - [`schema/v0.1/`](schema/v0.1/) — Canonical JSON Schema (Draft 2020-12) definitions for Profiles, Authoring Grants, and Resolved Proxy Grants.
 - [`rfcs/`](rfcs/) — Design RFCs (including [RFC 0002: Session-Scoped `forwardURL` Proxy for Vercel Sandbox](rfcs/0002-vercel-sandbox-forward-proxy.md) and the withdrawn [RFC 0001](rfcs/0001-vercel-sandbox-lowering.md)).
 - [`conformance/v0.1/`](conformance/v0.1/) — Declarative JSON conformance vectors (`SCB-01.json`–`SCB-22.json`) and admission validation corpus (`admission/cases.json`).

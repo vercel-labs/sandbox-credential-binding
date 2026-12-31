@@ -1,6 +1,14 @@
 import { createMdxComponents } from "@vercel/geistdocs/mdx";
 import type { MDXComponents } from "mdx/types";
 import { type ComponentPropsWithoutRef, Fragment } from "react";
+import { AsecConformanceExplorer } from "@/components/asec/asec-conformance-explorer";
+import { AsecLayersDiagram } from "@/components/asec/asec-layers-diagram";
+import { AsecShellInspector } from "@/components/asec/asec-shell-inspector";
+import { AsecSystemBoundariesDiagram } from "@/components/asec/asec-system-boundaries-diagram";
+import { BashTurnAnatomy } from "@/components/asec/bash-turn-anatomy";
+import { ModelViewTerminal } from "@/components/asec/model-view-terminal";
+import { RawShellFailures } from "@/components/asec/raw-shell-failures";
+import { ShellApproachSpectrum } from "@/components/asec/shell-approach-spectrum";
 import { Card, Cards } from "@/components/docs/cards";
 import { Figure } from "@/components/docs/figure";
 import { ConformanceExplorer } from "@/components/scb/conformance-explorer";
@@ -44,15 +52,23 @@ const InlineCode = ({ children, ...props }: ComponentPropsWithoutRef<"code">) =>
 
 export const getMDXComponents = (components?: MDXComponents): MDXComponents =>
   createMdxComponents({
+    AsecConformanceExplorer,
+    AsecLayersDiagram,
+    AsecShellInspector,
+    AsecSystemBoundariesDiagram,
+    BashTurnAnatomy,
     Card,
     Cards,
     ConformanceExplorer,
     Figure,
     GrantLifecycleDiagram,
+    ModelViewTerminal,
     ProblemDiagram,
+    RawShellFailures,
     RfcHeader,
     RuntimeTopologiesDiagram,
     SelectiveTlsDiagram,
+    ShellApproachSpectrum,
     StackCutaway,
     SystemBoundariesDiagram,
     WireInspector,

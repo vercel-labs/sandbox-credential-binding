@@ -1,0 +1,38 @@
+---
+title: Empirical Evidence
+description: Summary of the 6,000 multi-model trials and 17 real-sandbox traces behind ASEC v0.1, separating measured results from engineering judgment.
+---
+
+ASEC `0.1` draws on **6,000 audited multi-model trials** (`claude-sonnet-5.5`, `gpt-6-luna-fast`, `claude-haiku-5.5`, `gemini-3.5-flash-lite`) and **17 real-sandbox traces** comparing plain `bash` against structured payload parameters, token preprocessors, per-call scopes, and optional output flags. Full cohort details and sensitivity analyses live in [Specification §1.2](/docs/asec/spec-v0.1#12-empirical-grounding-informative) and [Appendix B](/docs/asec/spec-v0.1#appendix-b-empirical-guidance-evaluation--release-governance-informative).
+
+> **Measured results vs. engineering judgment:** The findings below drove ASEC's major architectural splits (external security, 4-bullet quoting guidance, vanilla schema, `$OUT_N`, `[stages:]`, and `-PGID`). Several lifecycle, provenance, and spill-containment rules in the specification—such as symlink/FIFO refusal, monotonic handle non-reuse, and three-tier provenance separation—are deliberate engineering judgments rather than experimentally established results.
+
+## 1. Plain `bash` + 4 quoting rules beat structured payload parameters
+
+We compared unframed raw `bash` against structured caller-side payload parameters (`env`, `files`, `args`, and combinations) and against plain `bash` paired with four concise quoting rules (`~312` Step-1 tokens, zero schema changes) across `1,152` trials.
+
+Plain `bash` with the four quoting rules led pooled task resolution at **95.3%** (up `+9.9 pp` over unframed raw `bash`), with **0 silent payload corruptions** and **5** quoting hazards versus **88** in unframed `bash` and **59–85** across payload-parameter variants. Because models stopped burning turns repairing mangled quotes, the four-bullet prompt also cut mean dynamic input tokens by **39.3%** and cost per resolved trial by **17%** relative to unframed `bash`.
+
+Even when models adopted `env`/`files`/`args` (`47%–93%`), they doubled backslashes more often when composing code inside separate JSON fields and bypassed those fields for quick inline one-liners (`192/196` inline-script expansion hazards in payload arms were bypasses; the four quoting rules dropped double-quoted `python3 -c "..."` on `gemini-3.5-flash-lite` from `106` to `0`). Token preprocessors that rewrote `$args.<key>` inside guest commands actively regressed task resolution by **−6.0 pp** (`−17.5 pp` `pass^5`) because `"$args.*"` collided with POSIX quoting on a third of adopters.
+
+In the original pooled paired McNemar tests, framed plain `bash` outperformed every alternative (`p = 0.00007` vs. unframed; `p = 0.00012–0.0309` vs. payload arms). In sensitivity analysis it retained the numerical lead (`95.8%`), though the margin over the strongest combined payload variant (`92.2%`) was not statistically significant (`p = 0.118`).
+
+## 2. Out-of-band approval + SCB cut write over-scoping without leaking secrets
+
+Across **3,480 SCB-evaluated trials** (covering scoped GitHub workflows, quoting stress tests, and hardened approval schemas), **0 credentials leaked** out of the sandbox.
+
+Moving repository scopes off `bash({ scopes })` into a reviewed out-of-band plan (`1,896` trials) cut write-only granted over-scoping **3.1×** (`3.9%` vs. `12.3%`, with `0` vs. `18` unjustified `contents:write` grants), while tying on task resolution across `claude-sonnet-5.5`, `gpt-6-luna-fast`, and `claude-haiku-5.5`. Adding an L7 proxy rule to block PR merge/approval operations lifted a hard policy-boundary task from `0/48` to `11/12` (`91.7%`).
+
+Schema ergonomics on the approval tool mattered on smaller models (`432` trials): relaxing three rigid edges (optional title, single-step plans without a `tasks` array, and empty `scopes: []`) raised `gemini-3.5-flash-lite` resolution from `75.0%` to `89.6%` (`0/204` vs. `9/204` write over-scoping, paired `p = 0.0039`).
+
+## 3. Zero-parameter launcher defaults paid off; optional flags went unused
+
+Real-sandbox traces and targeted launcher benchmarks separated helpful defaults from dead schema weight. Optional output flags (`outputFile`, `mergeStderr`) added `+104` to `+194` Step-1 schema tokens with **0/8** unprompted adoption in real-sandbox traces.
+
+In an audited raw-Bash configuration, global `set -o pipefail` accounted for **64%** (`9/14`) of `claude-sonnet-5.5` and **77%** (`10/13`) of `claude-haiku-5.5` errors when ordinary `cmd | head` commands exited `141` (`SIGPIPE`). Keeping `pipefail` off and emitting advisory `[stages:]` notes instead caught **20/20** genuine silent upstream pipe failures with **0** benign `| head` retries. Automatic `$OUT_N` spill handles were adopted in **36/36** truncating trials, reducing spill re-fetches by **19%** and median input tokens by **9.5%** compared to printing raw retained file paths.
+
+Real-sandbox failure modes also confirmed three operational boundaries: single-PID `child.kill()` leaked orphaned `PPID=1` `find /` grandchildren holding pipes open; disoriented low-tier models probed `127.0.0.1` loopback ports when credentials were absent from `bash`; and `gpt-6-luna-fast` passed millisecond-scale `timeout: 120000` **27 times across 8** real-sandbox traces.
+
+## Governing future revisions
+
+Because small eval panels can miss regressions, [Specification Appendix B](/docs/asec/spec-v0.1#appendix-b-empirical-guidance-evaluation--release-governance-informative) defines four release gates (`ASEC-EVAL-01` through `ASEC-EVAL-04`) for any future change to the quoting guidance or default tool schema: candidate hazard detection, a task-fixture silent-corruption oracle, a predeclared multi-tier non-inferiority gate (treating underpowered runs as inconclusive), and a total input-token economics check.

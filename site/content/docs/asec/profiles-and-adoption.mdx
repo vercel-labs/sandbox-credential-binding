@@ -1,0 +1,64 @@
+---
+title: Profiles & Adoption
+description: Deployment claims, graceful degradation when Layer 3 capabilities are omitted, and reference Bash launcher implementation notes.
+---
+
+ASEC separates a small mandatory security and guidance floor from seven optional host ergonomics capabilities so runtimes—from cloud microVM orchestrators to virtualized filesystems to local IDE terminals—can adopt what fits and advertise their exact support honestly (`ASEC-DEG-01`).
+
+## The three deployment claims
+
+| Claim                                            | Requirements                                                               | Intended Hosts                                          | Security Conformance                         |
+| :----------------------------------------------- | :------------------------------------------------------------------------- | :------------------------------------------------------ | :------------------------------------------- |
+| **ASEC-conformant (baseline)**                   | `asec.l1` + `asec.l2.guidance`                                             | Minimal SCB-backed sandboxes                            | Full Layer 1 security (`ASEC-T01`–`T06`)     |
+| **ASEC-conformant with advertised capabilities** | Baseline + exact advertised subset of `asec.l3.*` (`asec.l3.full` = all 7) | Full agent runtimes                                     | Full Layer 1 security + verified L3 vectors  |
+| **Guidance-compatible integration**              | `asec.l2.guidance` only (no Layer 1 isolation)                             | Local IDE terminals (e.g., VS Code integrated terminal) | **MUST NOT** claim ASEC security conformance |
+
+A Host Runtime MUST NOT advertise or include prompt instructions for any `asec.l3.*` capability it does not implement (`ASEC-L2-03`, `ASEC-L2-04`, `ASEC-DEG-01`).
+
+## Interactive profile & layer-invariance explorer
+
+Toggle Layer 1, Layer 2, and any of the seven optional Layer 3 capabilities—or pick a preset—to see which deployment claim applies, which conformance vectors are required, and what changes operationally when a capability is omitted:
+
+<AsecLayersDiagram />
+
+## Expected effects of missing Layer 3 capabilities
+
+By the **Layer-Invariance Security Guarantee** (`ASEC-L1-02`), omitting any or all Layer 3 capabilities causes **zero degradation** to Layer 1 credential secrecy, egress enforcement, approved policy enforcement, or out-of-band revocation (while authorized operations remain subject to task errors, and trusted components implementing spill-store or session boundaries remain responsible for them). See [Empirical Evidence](/docs/asec/evidence) for the underlying benchmark study:
+
+| Missing Capability           | Observed Effect in Benchmarks ([spec §7.2](/docs/asec/spec-v0.1#72-expected-effects-of-missing-capabilities))                                                                                                                           | Operational Consequence                                                                     |
+| :--------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------ |
+| `asec.l3.vanilla_schema`     | Optional `outputFile`/`mergeStderr` flags added `+104`–`+194` Step-1 tokens (`0/8` real-sandbox adoption); structured `env`/`files`/`args` params added `+411`–`+681` tokens and trailed `5.2–9.4 pp`.                                  | Schema complexity splits model attention and leaves raw one-liners unguarded.               |
+| `asec.l3.merged_streams`     | Split-stream runners separate `stdout` and `[stderr]`.                                                                                                                                                                                  | Extra turns correlating interleaved build/test errors unless the agent redirects `2>&1`.    |
+| `asec.l3.pipestatus`         | Default `pipefail` ON caused `64%` (`9/14`) of `claude-sonnet-5.5` and `77%` (`10/13`) of `claude-haiku-5.5` errors in an audited raw-Bash configuration; `pipefail` OFF without observation hid upstream failures under `exitCode: 0`. | Silent upstream pipe failures force manual re-runs once empty downstream output is noticed. |
+| `asec.l3.failure_truncation` | Tail-only truncation discards leading compiler and test errors on large failures.                                                                                                                                                       | Extra `head`/`sed` reads or command re-runs to reach the root error.                        |
+| `asec.l3.spill_handles`      | Raw retained file paths without `$OUT_N` saw `+23.8%` more spill re-fetches and `+10.5%` higher median input tokens.                                                                                                                    | Stateless runners lose truncated output completely, forcing full re-execution.              |
+| `asec.l3.pgid_isolation`     | Single-PID `child.kill()` leaked orphaned `PPID=1` grandchildren (`find /`) holding open pipe file descriptors.                                                                                                                         | Runner hangs until hard transport timeout or accumulates orphan CPU/lock load.              |
+| `asec.l3.timeout_clamp`      | `gpt-6-luna-fast` passed millisecond-scale `timeout: 120000` `27` times across `8` real-sandbox trials.                                                                                                                                 | Uncorrected unit confusion causes unexpected background yields or excessive waits.          |
+
+## Reference implementation notes (Bash launchers)
+
+Adapting a Bash-backed sandbox runner to `asec.l3.full` surfaced four concrete implementation subtleties that apply to most Bash harnesses (full notes in [Appendix A of the spec](/docs/asec/spec-v0.1#appendix-a-reference-bash-launcher-implementation-notes-informative)):
+
+### 1. Why `eval` breaks `PIPESTATUS` observation
+
+Running guest commands inside `eval "$cmd"` with an outer `EXIT` trap fails [`ASEC-T09`](/docs/asec/conformance#ASEC-T09), because successful completion of the `eval` builtin overwrites `PIPESTATUS` with `[0]`.
+
+One verified alternative on GNU Bash writes a small per-job init file containing `unset BASH_ENV` followed by an `EXIT` trap serializing `"${PIPESTATUS[@]}"` (one status per line so a guest setting `IFS=,` cannot corrupt output), and executes:
+
+```bash
+BASH_ENV="$init_file" exec bash -c -- "$cmd"
+```
+
+This keeps `command` byte-for-byte verbatim (preserving `line 1` syntax-error numbers and `--` protection for `-`-prefixed commands), yields cleanly to guest `EXIT` traps ([`ASEC-T10`](/docs/asec/conformance#ASEC-T10)), and avoids leaking `BASH_ENV` into nested shells.
+
+### 2. End-to-end head+tail slicing
+
+Updating final string formatting alone violates `ASEC-L3-08`: streaming readers, background job polls, terminating-timeout readers, and fallback paths must all retain a bounded head buffer alongside the tail buffer until exit status is known.
+
+### 3. Wire-compatible execution metadata
+
+When a harness exposes a closed output union (`additionalProperties: false`), keep `stderr: ""` populated under merged streams (remembering that outer merging reflects write-arrival order, not logical program order across buffered writers, `ASEC-L3-02`) and carry internal execution metadata (`timeoutClamped`, `effectiveWaitSeconds`, `disposition`, `timedOut`, `outVar`, `pipestatus`) either by plumbing an internal metadata object alongside tool results to the renderer **or** by deliberately versioning the output schema together with downstream consumers ([Appendix A.3](/docs/asec/spec-v0.1#a3-closed-output-schemas-and-internal-execution-metadata)).
+
+### 4. Bounded monotonic `$OUT_N` registry
+
+Track retained spill files on the trusted host session object, verify object identity before reading or publishing (refusing symlinks, FIFOs, and devices, `ASEC-L3-10`), expose completed artifacts as read-only where supported (`chmod 0444` on POSIX or a VFS read-only flag, `ASEC-L3-11`), evict oldest finalized entries without ever reusing `N`, and inject only currently valid `OUT_<N>` variables into subsequent commands. Within a single-UID POSIX sandbox, note that `0444` is an accidental-overwrite guard rather than tamper-proofing because a guest process owning the file can `chmod u+w` it ([spec §8.2](/docs/asec/spec-v0.1#82-spill-store-object-identity-vs-same-uid-mutability)).

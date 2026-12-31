@@ -1,0 +1,70 @@
+---
+title: Shell Mechanics
+description: Concrete terminal behavior for quoting, pipelines, truncation, and timeouts, plus output provenance and Layer 1 boundaries.
+---
+
+Four recurring shell behaviors account for most wasted agent turns. Comparing what comes back to the model under naive shell defaults versus ASEC shows what each launcher rule changes.
+
+## What the model sees
+
+Switch between the four cases below to compare naive shell output against ASEC's quoting guidance and launcher defaults:
+
+<ModelViewTerminal />
+
+## Quoting guidance vs. payload parameters
+
+When an agent passes Markdown, JSON, commit messages, or inline scripts through `bash`, one alternative is to add structured payload fields (`args`, `env`, `files`) to the tool schema so the model avoids shell quoting.
+
+In our evaluations, plain `bash` paired with four concise quoting rules (`asec.guidance.v1`, under `400` tokens) outperformed separate payload parameters ([Empirical Evidence](/docs/asec/evidence#plain-bash--4-quoting-rules-beat-structured-payload-parameters)). Models doubled backslashes more often when composing code, regexes, and paths inside separate JSON fields than inside a single-quoted shell heredoc; payload parameters still left quick inline commands (`python3 -c "..."`, `jq "..."`) unguarded; and single-quoted heredocs avoid per-call `$INPUT_DIR` lifecycles and filename-vs-content confusion (`$ARG_k_FILE`).
+
+```text
+When passing multiline text, Markdown, JSON, code blocks, scripts, or strings containing quotes, backticks, `$VAR`, `$(...)`, backslashes, or leading `-` characters in `bash`:
+- Never embed backticks, `$VAR`, or `$(...)` inside double-quoted strings (`"..."`) or unquoted heredocs (`<<EOF`) when you want literal text — Bash executes backticks and expands `$VAR` silently.
+- Use a single-quoted heredoc with a unique delimiter (`<<'UNIQUE_EOF'`, never plain `EOF` if the text may contain `EOF`) piped into `--body-file -`, `git commit -F -`, or `gh api --input -`.
+- Run inline scripts via single-quoted heredocs (`python3 - <<'PY'`, `node - <<'JS'`) or single-quoted `jq '...'` expressions — never double-quote inline scripts containing `$` or quotes.
+- Use `--` before positional values that may start with `-` (and `printf '%s\n'` instead of `echo`) so leading `-` lines are never parsed as flags.
+```
+
+Core guidance MUST NOT mention optional Layer 3 capabilities (`ASEC-L2-03`). When `$OUT_N` spill handles are enabled, a host MAY append one sentence describing `$OUT_N` (`ASEC-L2-04`). Implementations that modify the wording MUST declare a distinct revision identifier (`ASEC-L2-01`, `ASEC-L2-02`).
+
+## Separating guest bytes from host metadata
+
+When a launcher appends diagnostics (`[stages: 2 | 0]`, `$OUT_1`, timeout notices), a guest command can print identical bracketed lines to `stdout`. ASEC separates output into **three provenance tiers** (`ASEC-L3-17`) and forbids parsing rendered text to drive harness state:
+
+- **Tier 1 · Command output (untrusted):** Guest `stdout`/`stderr` and retained `$OUT_N` bytes—task evidence only.
+- **Tier 2 · Pipeline observation (advisory):** Guest-derived `PIPESTATUS` (`[stages: ...]`).
+- **Tier 3 · Host annotation (trusted metadata):** Truncation notices, `$OUT_N` handles, and timeout notices, always produced from internal execution metadata.
+
+Inspect five invocations—including a spoofed annotation attempt—to see how verbatim input, launcher steps, output provenance, and internal metadata relate:
+
+<AsecShellInspector />
+
+### Timeout disposition (`K` and `Y`)
+
+For hosts advertising `asec.l3.timeout_clamp` (`ASEC-L3-15`, `ASEC-L3-16`), `timeout` is always interpreted in **seconds**. Let **`K`** be the largest explicit terminating timeout (default `120` s) and **`Y`** be the configured foreground yield window (`Y <= K`, default `120` s). Background-capable hosts follow the table below; **kill-only hosts** MUST declare a kill-only policy (`disposition: "kill"`, `timeoutClamped: true`) rather than guessing units from magnitude:
+
+| `timeout` input                          | Foreground wait | If still running (background-capable) | Boundary Notice                                          |
+| :--------------------------------------- | :-------------- | :------------------------------------ | :------------------------------------------------------- |
+| Omitted                                  | `Y`             | Continue in background                | Normal handoff only                                      |
+| `0 < timeout <= K`                       | `timeout`       | Terminate scope (`ASEC-L3-14`)        | None                                                     |
+| `timeout > K` (e.g., `300`)              | `Y`             | Continue in background                | Explain effective wait `Y` and background continuation   |
+| `timeout > K`, ms-scale (e.g., `120000`) | `Y`             | Continue in background                | Explain wait `Y`, backgrounding, and seconds-not-ms unit |
+
+If a command finishes before `Y`, the host MUST NOT claim background continuation.
+
+## How Layer 1 keeps security independent
+
+The quoting rules and launcher defaults above affect reliability and token usage. Authorization and credential secrecy live outside the shell interpreter, in the trusted control plane and the [SCB `0.1`](/docs/spec-v0.1) egress proxy:
+
+<AsecSystemBoundariesDiagram />
+
+Layer 1 (`asec.l1`) sets six security rules outside the shell interpreter:
+
+1. Deliver `command` verbatim with no command-string authorization parser or `$args.<key>` token rewriter (`ASEC-L1-01`), because arbitrary shell indirection (`eval`, Python, Node, compiled binaries) defeats text-level security checks and rewriters collide with POSIX quoting.
+2. Keep real credentials outside sandbox environment variables, `/proc/*/environ`, and workspace files via [SCB `0.1`](/docs/spec-v0.1) placeholders or `inject` mode (`ASEC-L1-03`).
+3. Route outbound credentialed traffic through an SCB egress proxy and isolate sandboxes at the network-namespace/loopback level (or peer-authenticated UDS) so guest code cannot reach `127.0.0.1` host or peer listeners (`ASEC-L1-04`).
+4. Enforce grant expiry and synchronous revocation at the proxy—including on open HTTP/1.1 keep-alive connections—without killing running shells or disabling background continuation (`ASEC-L1-05`).
+5. Enforce every restriction in an approved policy outside the guest shell (e.g., `scb.l7_rules`), refusing authorization if a restriction cannot be enforced externally (`ASEC-L1-06`).
+6. Omit per-call `scopes`, `permissions`, or `credentials` from the `bash` tool schema so authority is granted and modified out-of-band (`ASEC-L1-07`).
+
+Under **Layer-Invariance** (`ASEC-L1-02`), omitting Layer 2 guidance or any Layer 3 launcher feature cannot leak credentials or expand configured endpoint policy. Layer-Invariance covers **authorization and secrecy**—it does not guarantee task correctness or make already-authorized writes harmless, and trusted host components implementing spill-store or session boundaries remain responsible for them.

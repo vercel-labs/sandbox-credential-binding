@@ -29,6 +29,7 @@ export const nav = [
   { label: "Standards", href: "/docs/standards" },
   { label: "Conformance", href: "/docs/conformance" },
   { label: "Spec v0.1", href: "/docs/spec-v0.1" },
+  { label: "ASEC v0.1", href: "/docs/asec" },
   { label: "RFCs", href: "/docs/rfcs" },
 ];
 
@@ -49,6 +50,7 @@ export const agent = {
     useCases: [
       "Keep real API keys and OAuth tokens out of untrusted sandboxes while running unmodified CLIs and SDKs",
       "Verify egress credential-substitution proxies against a shared conformance suite",
+      "Expose plain bash safely and reliably in agent harnesses on top of SCB (ASEC v0.1)",
     ],
   },
   links: [
@@ -67,6 +69,12 @@ export const agent = {
       label: "Conformance",
       href: "/docs/conformance",
       description: "Executable test vectors SCB-01 through SCB-22",
+    },
+    {
+      label: "ASEC v0.1 (Companion Spec)",
+      href: "/docs/asec",
+      description:
+        "Agent Shell Execution Contract: exposing plain bash safely and reliably on top of SCB v0.1",
     },
     {
       label: "RFCs",

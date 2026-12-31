@@ -1,0 +1,55 @@
+---
+title: ASEC Overview
+description: How agent harnesses expose plain bash safely and reliably on top of SCB v0.1.
+---
+
+Coding agents work well when they can run ordinary `bash` commands and compose tools like `git`, `gh`, `jq`, `grep`, and test runners directly, but exposing a raw shell on its own runs into six recurring failures:
+
+<RawShellFailures />
+
+**Agent Shell Execution Contract (ASEC) 0.1** builds on [Sandbox Credential Binding (SCB)](/docs) to handle all six around a plain `bash({ command, timeout? })` tool rather than inside a command parser or wrapper schema. The diagram below traces how a single `bash` turn divides that work across five boundaries:
+
+<BashTurnAnatomy />
+
+## Why separate the layers
+
+Trying to solve those failures inside the `bash` tool interface—by parsing command strings for security or adding wrapper parameters (`scopes`, `args`, `env`, `files`, `outputFile`)—creates a different set of problems: shell indirection bypasses command-text checks, extra parameters bloat every turn's schema, and models still fall back to raw one-liners when quoting gets in the way.
+
+Moving authorization to the network boundary changes what a shell mistake can cost. When an external SCB egress proxy and an out-of-band approval flow enforce credentials and endpoint rules on the wire, a quoting bug or noisy log can cause a retry—or a bad write within already-approved scope—without leaking credentials or escalating privileges:
+
+1. Keep real credentials, endpoint rules, and synchronous revocation in the external SCB egress proxy and out-of-band approval flow rather than in a command parser or per-call scope arguments (Layer 1).
+2. Supply four short quoting rules in the prompt—single-quoted heredocs (`<<'UNIQUE_EOF'`), single-quoted inline scripts, `--` before flag-like values, and `printf` instead of `echo`—instead of adding structured payload fields to the tool schema (Layer 2).
+3. Run stream merging, `pipefail`-free pipeline status notes (`[stages:]`), failure-aware head+tail truncation, out-of-repo `$OUT_N` spill handles, process-group teardown (`-PGID`), and seconds-unit timeout notices automatically at the launcher boundary without adding tool flags (Layer 3).
+
+## Comparing the three designs
+
+The table below compares leaving `bash` unframed, pushing authorization and payload handling into a wrapper interface, and separating the boundary across layers as ASEC specifies:
+
+<ShellApproachSpectrum />
+
+## Empirical background
+
+The design choices in ASEC `0.1` were tested across **6,000 multi-model trials** and **17 real-sandbox traces** comparing unframed shells, payload parameters, token preprocessors, per-call scopes, and zero-parameter launcher defaults. See [Empirical Evidence](/docs/asec/evidence) for the consolidated results, baselines, and statistical caveats.
+
+## Documentation
+
+<Cards>
+  <Card title="Shell Mechanics" href="/docs/asec/architecture">
+    Concrete before/after terminal output for quoting, pipes, long failures, and timeouts, plus
+    output provenance and Layer 1 SCB boundaries.
+  </Card>
+  <Card title="Profiles & Adoption" href="/docs/asec/profiles-and-adoption">
+    Interactive profile explorer for choosing a deployment claim and optional Layer 3 defaults, plus
+    Bash launcher implementation notes.
+  </Card>
+  <Card title="Empirical Evidence" href="/docs/asec/evidence">
+    Consolidated findings from the 6,000-trial study and real-sandbox traces behind ASEC v0.1.
+  </Card>
+  <Card title="Conformance & Evaluation" href="/docs/asec/conformance">
+    Interactive explorer for `ASEC-T01`–`ASEC-T20`, declarative fixture schema, and empirical
+    release governance.
+  </Card>
+  <Card title="ASEC Specification v0.1" href="/docs/asec/spec-v0.1">
+    Full normative draft specification for Agent Shell Execution Contract (ASEC) `0.1`.
+  </Card>
+</Cards>

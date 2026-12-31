@@ -1,0 +1,12 @@
+{
+  "title": "ASEC v0.1",
+  "defaultOpen": true,
+  "pages": [
+    "index",
+    "architecture",
+    "profiles-and-adoption",
+    "evidence",
+    "conformance",
+    "spec-v0.1"
+  ]
+}

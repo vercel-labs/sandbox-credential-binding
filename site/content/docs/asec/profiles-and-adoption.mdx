@@ -3,7 +3,9 @@ title: Profiles & Adoption
 description: Deployment claims, graceful degradation when Layer 3 capabilities are omitted, and reference Bash launcher implementation notes.
 ---
 
-ASEC separates a small mandatory security and guidance floor from seven optional host ergonomics capabilities so runtimes—from cloud microVM orchestrators to virtualized filesystems to local IDE terminals—can adopt what fits and advertise their exact support honestly (`ASEC-DEG-01`).
+ASEC separates a baseline floor—mandatory **security invariants** (`asec.l1`) paired with portable **payload integrity** (`asec.l2.guidance`)—from seven modular **operational reliability** capabilities (`asec.l3.*`).
+
+Layer 2 is required in the baseline not because prompting enforces security (Layer 1 never depends on it), but because four prompt rules take zero host changes and stop silent `exit 0` corruption. Layer 3 is modular because runtimes differ in OS, VFS, and transport primitives, not because production agent harnesses can comfortably skip it—leaving those defaults out is what pushes teams into ad-hoc wrapper flags and workarounds. Advertising the exact subset implemented lets minimal hosts stay honest (`ASEC-DEG-01`) while full runtimes verify every launcher behavior.
 
 ## The three deployment claims
 
@@ -17,7 +19,7 @@ A Host Runtime MUST NOT advertise or include prompt instructions for any `asec.l
 
 ## Interactive profile & layer-invariance explorer
 
-Toggle Layer 1, Layer 2, and any of the seven optional Layer 3 capabilities—or pick a preset—to see which deployment claim applies, which conformance vectors are required, and what changes operationally when a capability is omitted:
+Toggle Layer 1, Layer 2, and any of the seven modular Layer 3 capabilities—or pick a preset—to see which deployment claim applies, which conformance vectors are required, and what changes operationally when a capability is omitted:
 
 <AsecLayersDiagram />
 

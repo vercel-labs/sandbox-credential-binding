@@ -2,8 +2,9 @@
 
 import { Check, ShieldAlert, ShieldCheck, Terminal } from "lucide-react";
 import Link from "next/link";
-import { type KeyboardEvent, useId, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { JsonView } from "@/components/json/json-view";
+import { Mono } from "./inline-code";
 
 type ProvenanceTier = "command" | "pipeline" | "host";
 
@@ -22,7 +23,8 @@ interface ShellScenario {
   launcherSteps: { label: string; detail: string }[];
   outputLines: OutputLine[];
   metadata: Record<string, string | number | boolean | null>;
-  invariant: string;
+  footerLabel: string;
+  footerText: ReactNode;
 }
 
 const scenarios: ShellScenario[] = [
@@ -60,8 +62,13 @@ const scenarios: ShellScenario[] = [
       pipestatus: null,
       outVar: null,
     },
-    invariant:
-      "Backticks, $NODE_ENV, and the leading `-` value arrive verbatim without shell expansion; SCB enforces authorization on the wire.",
+    footerLabel: "Payload integrity + Layer 1",
+    footerText: (
+      <>
+        Backticks, <Mono>$NODE_ENV</Mono>, and the leading <Mono>-</Mono> value arrive verbatim
+        without shell expansion; SCB enforces authorization on the wire.
+      </>
+    ),
   },
   {
     id: "pipestatus",
@@ -97,8 +104,13 @@ const scenarios: ShellScenario[] = [
       pipestatus: "[2, 0]",
       outVar: null,
     },
-    invariant:
-      "A benign `yes | head -n 5` observes [141, 0] and emits no note; guest EXIT traps always take precedence (ASEC-T10).",
+    footerLabel: "Operational default",
+    footerText: (
+      <>
+        A benign <Mono>yes | head -n 5</Mono> observes <Mono>[141, 0]</Mono> and emits no note;
+        guest <Mono>EXIT</Mono> traps always take precedence (<Mono>ASEC-T10</Mono>).
+      </>
+    ),
   },
   {
     id: "truncation",
@@ -142,8 +154,13 @@ const scenarios: ShellScenario[] = [
       pipestatus: null,
       outVar: "OUT_1",
     },
-    invariant:
-      "Next turn can run `grep -n 'AssertionError' \"$OUT_1\"` without re-running `pnpm test` or dirtying git status.",
+    footerLabel: "Operational default",
+    footerText: (
+      <>
+        Next turn can run <Mono>{"grep -n 'AssertionError' \"$OUT_1\""}</Mono> without re-running{" "}
+        <Mono>pnpm test</Mono> or dirtying <Mono>git status</Mono>.
+      </>
+    ),
   },
   {
     id: "timeout",
@@ -182,8 +199,14 @@ const scenarios: ShellScenario[] = [
       effectiveWaitSeconds: 30,
       disposition: "background",
     },
-    invariant:
-      'If the command finishes before Y, the host omits the backgrounding claim; kill-only hosts instead declare disposition: "kill" (ASEC-L3-15/16).',
+    footerLabel: "Operational default",
+    footerText: (
+      <>
+        If the command finishes before <Mono>Y</Mono>, the host omits the backgrounding claim;
+        kill-only hosts instead declare <Mono>disposition: &quot;kill&quot;</Mono> (
+        <Mono>ASEC-L3-15/16</Mono>).
+      </>
+    ),
   },
   {
     id: "spoof",
@@ -212,8 +235,13 @@ const scenarios: ShellScenario[] = [
       pipestatus: null,
       outVar: null,
     },
-    invariant:
-      "Text-only renderers never claim bracket formatting authenticates origin; trusted state lives solely in execution metadata (ASEC-L3-17).",
+    footerLabel: "Provenance invariant",
+    footerText: (
+      <>
+        Text-only renderers never claim bracket formatting authenticates origin; trusted state lives
+        solely in execution metadata (<Mono>ASEC-L3-17</Mono>).
+      </>
+    ),
   },
 ];
 
@@ -395,8 +423,9 @@ export const AsecShellInspector = () => {
           </div>
         </div>
 
-        <div className="border-t border-gray-alpha-300 bg-background-200 px-4 py-2.5 font-mono text-[11px] leading-4 text-gray-900">
-          <strong className="text-gray-1000">Invariant:</strong> {scenario.invariant}
+        <div className="border-t border-gray-alpha-300 bg-background-200 px-4 py-2.5 text-xs leading-5 text-pretty text-gray-900">
+          <strong className="font-medium text-gray-1000">{scenario.footerLabel}:</strong>{" "}
+          {scenario.footerText}
         </div>
       </div>
     </div>

@@ -12,14 +12,16 @@
 
 The Agent Shell Execution Contract (ASEC) defines how an agent harness exposes
 a general-purpose shell without making shell command interpretation responsible
-for authorization. ASEC separates three responsibilities: external enforcement
-of credential and network policy through Sandbox Credential Binding (SCB)
-`0.1`; portable, versioned guidance for passing literal text and nested scripts
-through the shell; and optional zero-parameter host defaults for reporting
-execution results, retaining truncated output, and managing command lifetimes.
+for authorization. ASEC separates three responsibilities: **security
+invariants** enforced externally through Sandbox Credential Binding (SCB) `0.1`;
+**payload integrity** via portable, versioned guidance for passing literal text
+and nested scripts through the shell without silent `exit 0` corruption; and
+**operational reliability** via zero-parameter host defaults—modular by host
+capability—for reporting execution results, retaining truncated output, and
+managing command lifetimes.
 
 A conformant deployment enforces its authorization policy independently of
-agent adherence to the guidance and the availability of optional host
+agent adherence to the guidance and the availability of modular host
 capabilities. ASEC defines the behavior of each capability, the requirements
 for claiming support, and the distinction between deterministic host
 conformance testing and empirical evaluation of agent reliability.
@@ -33,7 +35,7 @@ conformance testing and empirical evaluation of agent reliability.
 3. [Architecture, Command-Text Boundary, and Trust Model](#3-architecture-command-text-boundary-and-trust-model)
 4. [Layer 1 — External Security Boundary (SCB `0.1` Composition)](#4-layer-1--external-security-boundary-scb-01-composition)
 5. [Layer 2 — Portable Agent Guidance Contract (`asec.l2.guidance`)](#5-layer-2--portable-agent-guidance-contract-asecl2guidance)
-6. [Layer 3 — Optional Host Ergonomics Capabilities (`asec.l3.*`)](#6-layer-3--optional-host-ergonomics-capabilities-asecl3)
+6. [Layer 3 — Modular Operational Reliability Capabilities (`asec.l3.*`)](#6-layer-3--modular-operational-reliability-capabilities-asecl3)
 7. [Deployment Profiles and Expected Effects of Missing Capabilities](#7-deployment-profiles-and-expected-effects-of-missing-capabilities)
 8. [Security Considerations](#8-security-considerations)
 9. [Host Conformance Contract](#9-host-conformance-contract)
@@ -80,23 +82,27 @@ privileges.
 ASEC `0.1` keeps the tool interface plain `bash({ command, timeout? })` and
 assigns each responsibility to the boundary that can handle it:
 
-1. **External security (Layer 1):** Real credentials, endpoint rules, and
+1. **Security invariants (Layer 1):** Real credentials, endpoint rules, and
    synchronous revocation live in the SCB `0.1` egress proxy and out-of-band
    approval flow rather than in a command parser or per-call scope arguments.
-2. **Portable quoting guidance (Layer 2):** Four concise verbatim-boundary
-   rules in the prompt replace caller-side payload parameters.
-3. **Zero-parameter launcher defaults (Layer 3):** Optional host capabilities
-   handle stream merging, pipeline status observation, failure-aware
-   truncation, out-of-repo spill handles, process-group teardown, and
-   seconds-based timeout notices automatically without adding tool flags.
+2. **Payload integrity (Layer 2):** Four concise verbatim-boundary rules in the
+   prompt replace caller-side payload parameters and stop silent `exit 0`
+   corruption without requiring host runtime changes (never relied on for
+   security).
+3. **Operational reliability (Layer 3):** Zero-parameter launcher defaults—
+   modular because runtimes differ in OS, VFS, and transport primitives rather
+   than because production agent harnesses can comfortably omit them—handle
+   stream merging, pipeline status observation, failure-aware truncation,
+   out-of-repo spill handles, process-group teardown, and seconds-based timeout
+   notices automatically without adding tool flags.
 
 ### 1.1 Scope and Non-Goals
 
 ASEC specifies the Command-Text Boundary and Layer-Invariance Security
 Guarantee composing with SCB `0.1`, a versioned portable guidance contract
-(`asec.guidance.v1`), seven optional host capabilities (`asec.l3.*`) with a
-three-tier output provenance contract, deployment claims, a declarative host
-conformance suite (§9), and an empirical guidance evaluation profile
+(`asec.guidance.v1`), seven modular host reliability capabilities (`asec.l3.*`)
+with a three-tier output provenance contract, deployment claims, a declarative
+host conformance suite (§9), and an empirical guidance evaluation profile
 (Appendix B).
 
 Out of scope for `0.1`: SCB egress-proxy wire protocols (SCB `0.1`), plan
@@ -227,9 +233,9 @@ The Agent and all code executing inside the Sandbox belong to the **untrusted
 execution domain**. Credential custody, external authorization, egress
 enforcement, cancellation scopes, and the session spill registry belong to the
 **trusted host and network domain**. A single `bash` turn crosses five distinct
-boundaries: Step-1 quoting guidance (Layer 2), the verbatim tool interface
-(`{ command, timeout? }`), optional host launcher defaults (Layer 3), the
-external SCB `0.1` egress proxy and control plane (Layer 1), and the
+boundaries: Step-1 payload-integrity guidance (Layer 2), the verbatim tool
+interface (`{ command, timeout? }`), modular host launcher defaults (Layer 3),
+the external SCB `0.1` egress proxy and control plane (Layer 1), and the
 provenance-separated result returned to the model.
 
 ```mermaid
@@ -241,9 +247,9 @@ flowchart LR
         Proxy["SCB 0.1 Egress Proxy<br/>(Substitutions, Rules, Revocation)"]
     end
 
-    subgraph HostPlane["Trusted Host Runtime (Layer 2 + Optional Layer 3)"]
-        Guide["Layer 2: Portable Guidance<br/>(asec.guidance.v1)"]
-        Launcher["Layer 3: Host Launcher &<br/>Trusted Spill Registry"]
+    subgraph HostPlane["Trusted Host Runtime (Layer 2 + Modular Layer 3)"]
+        Guide["Layer 2: Payload Integrity<br/>(asec.guidance.v1)"]
+        Launcher["Layer 3: Operational Reliability<br/>& Trusted Spill Registry"]
     end
 
     subgraph Untrusted["Untrusted Sandbox"]
@@ -293,10 +299,10 @@ serve as a security boundary, and token rewriting collides with POSIX quoting.
 *Scope qualification:* `ASEC-L1-02` does not establish task correctness, output
 authenticity, availability, or the harmlessness of operations that the
 authorization policy permits. Furthermore, while Layer 1 must not depend on
-ergonomic behavior, trusted host components that implement both ergonomic
-features and security-sensitive boundaries (such as session isolation or
-artifact containment) remain responsible for the security boundaries entrusted
-to them.
+Layer 3 operational-reliability defaults, trusted host components that implement
+those defaults alongside security-sensitive boundaries (such as session
+isolation or artifact containment) remain responsible for the security
+boundaries entrusted to them.
 
 ### 3.4 Threat Model
 
@@ -420,7 +426,7 @@ which exists in the framed vanilla interface.
 
 ---
 
-## 6. Layer 3 — Optional Host Ergonomics Capabilities (`asec.l3.*`)
+## 6. Layer 3 — Modular Operational Reliability Capabilities (`asec.l3.*`)
 
 ### 6.1 Vanilla Tool Schema (`asec.l3.vanilla_schema`)
 
@@ -591,6 +597,14 @@ the configured foreground yield window (`Y <= K`, default `120` s).
   (such as uncontrolled IDE terminals) **MAY** claim only *guidance-compatible
   integration*.
 
+*Design rationale (Informative):* Layer 2 (`asec.l2.guidance`) is included in
+the baseline not because prompting enforces security (Layer 1 never depends on
+it), but because four prompt rules require zero host runtime changes and prevent
+silent `exit 0` payload corruption. Layer 3 (`asec.l3.*`) is modular because
+runtimes differ in OS, VFS, and transport primitives, not because production
+agent harnesses can comfortably skip it—omitting those defaults is what drives
+harnesses into ad-hoc wrapper flags and workarounds.
+
 ### 7.2 Expected Effects of Missing Capabilities
 
 By `ASEC-L1-02`, omitting any or all Layer 3 capabilities causes **zero
@@ -622,9 +636,9 @@ terminals or virtualized-filesystem runtimes) remains an empirical question.
 
 ### 8.1 Host Responsibility vs. Advisory Guest Signals
 
-Layer 1 policy must not depend on Layer 2 guidance or Layer 3 ergonomics
-(`ASEC-L1-02`). At the same time, any trusted Host Runtime component that
-implements ergonomic features alongside security-sensitive isolation (session
+Layer 1 policy must not depend on Layer 2 guidance or Layer 3 reliability
+defaults (`ASEC-L1-02`). At the same time, any trusted Host Runtime component
+that implements Layer 3 defaults alongside security-sensitive isolation (session
 boundaries, Spill Store object identity, cancellation scopes) remains
 responsible for those boundaries. Guest-derived signals—including `[stages:]`
 pipeline statuses, output text resembling host annotations, and guest-readable

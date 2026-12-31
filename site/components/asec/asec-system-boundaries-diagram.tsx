@@ -24,7 +24,7 @@ const handoffSteps = [
     num: "03",
     edge: "Host Launcher → Sandbox Shell",
     detail:
-      "Delivers command byte-for-byte verbatim with optional $OUT_N handles (no auth parsing)",
+      "Delivers command byte-for-byte verbatim with $OUT_N spill handles when enabled (no auth parsing)",
   },
   {
     num: "04",
@@ -55,7 +55,7 @@ export const AsecSystemBoundariesDiagram = () => (
               Trusted Control &amp; Network (Layer 1)
             </span>
             <span className="bg-green-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-medium whitespace-nowrap text-green-1000 uppercase">
-              Security boundary
+              Security invariants
             </span>
           </div>
 
@@ -109,10 +109,10 @@ export const AsecSystemBoundariesDiagram = () => (
             <div className="border border-gray-alpha-300 bg-background-100 p-3">
               <div className="flex items-center gap-1.5 font-mono text-[10px] leading-4 tracking-wider text-gray-900 uppercase">
                 <BookOpen className="size-3 shrink-0" />
-                <span>Layer 2 · Mandatory</span>
+                <span>Layer 2 · Baseline</span>
               </div>
               <div className="mt-1 text-xs leading-5 font-semibold text-gray-1000">
-                Portable Guidance
+                Payload Integrity
               </div>
               <p className="mt-1 mb-0 font-mono text-[10px] leading-4 text-pretty text-gray-900">
                 Versioned 4-bullet quoting contract (asec.guidance.v1)
@@ -122,10 +122,10 @@ export const AsecSystemBoundariesDiagram = () => (
             <div className="border border-gray-alpha-300 bg-background-100 p-3">
               <div className="flex items-center gap-1.5 font-mono text-[10px] leading-4 tracking-wider text-gray-900 uppercase">
                 <Terminal className="size-3 shrink-0" />
-                <span>Layer 3 · Optional</span>
+                <span>Layer 3 · Recommended</span>
               </div>
               <div className="mt-1 text-xs leading-5 font-semibold text-gray-1000">
-                Host Launcher &amp; Registry
+                Operational Reliability
               </div>
               <p className="mt-1 mb-0 font-mono text-[10px] leading-4 text-pretty text-gray-900">
                 Verbatim dispatch, -PGID scopes, slicing &amp; trusted $OUT_N registry

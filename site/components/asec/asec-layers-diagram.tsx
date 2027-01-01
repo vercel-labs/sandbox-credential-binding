@@ -133,7 +133,7 @@ export const AsecLayersDiagram = () => {
     if (enabledL3.size === allL3Ids.length) {
       claimTitle = "ASEC-conformant (asec.l3.full)";
       claimDetail =
-        "Meets Layer 1 SCB security floor, portable Layer 2 guidance, and all 7 optional host capabilities.";
+        "Meets the Layer 1 security floor, Layer 2 payload-integrity baseline, and all 7 operational-reliability defaults.";
     } else if (enabledL3.size > 0) {
       claimTitle = `ASEC-conformant (+${enabledL3.size} advertised L3)`;
       claimDetail =
@@ -189,7 +189,7 @@ export const AsecLayersDiagram = () => {
 
   const vectorScopeNote = isBaselineConformant
     ? enabledL3.size === 0
-      ? "Baseline floor only (ASEC-T01–T06); no optional Layer 3 vectors apply."
+      ? "Baseline floor only (ASEC-T01–T06); no modular Layer 3 vectors apply."
       : enabledL3.has("asec.l3.merged_streams")
         ? "Excludes split-stream-only vectors ASEC-T17 & ASEC-T18."
         : "Merged-stream vector ASEC-T08 excluded; split-stream cross vectors apply where selected."
@@ -241,7 +241,7 @@ export const AsecLayersDiagram = () => {
                 Layer 1 · Mandatory
               </span>
               <span className="text-sm font-semibold text-gray-1000">
-                External Security Boundary (SCB 0.1 Composition)
+                Security Invariants — SCB 0.1 Composition
               </span>
             </div>
             <button
@@ -276,11 +276,10 @@ export const AsecLayersDiagram = () => {
                   l2Enabled ? "bg-amber-200 text-amber-1000" : "bg-gray-alpha-200 text-gray-900"
                 }`}
               >
-                Layer 2 · Mandatory
+                Layer 2 · Baseline
               </span>
               <span className="text-sm font-semibold text-gray-1000">
-                Portable Agent Guidance Contract (
-                <code className="font-mono text-xs">asec.guidance.v1</code>)
+                Payload Integrity (<code className="font-mono text-xs">asec.guidance.v1</code>)
               </span>
             </div>
             <button
@@ -308,10 +307,10 @@ export const AsecLayersDiagram = () => {
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <span className="bg-gray-alpha-200 px-1.5 py-0.5 font-mono text-[10px] leading-4 font-semibold text-gray-1000 uppercase">
-                Layer 3 · Optional ({enabledL3.size}/{allL3Ids.length})
+                Layer 3 · Recommended ({enabledL3.size}/{allL3Ids.length})
               </span>
               <span className="text-sm font-semibold text-gray-1000">
-                Composable Host Ergonomics (<code className="font-mono text-xs">asec.l3.*</code>)
+                Operational Reliability (<code className="font-mono text-xs">asec.l3.*</code>)
               </span>
             </div>
             <div className="flex items-center gap-1.5 font-mono text-[11px]">
@@ -332,6 +331,10 @@ export const AsecLayersDiagram = () => {
               </button>
             </div>
           </div>
+          <p className="mt-1.5 mb-0 text-xs leading-5 text-pretty text-gray-900">
+            Zero-parameter launcher defaults recommended for production harnesses—modular by host
+            primitive so minimal runtimes can opt out honestly without weakening Layer 1 security.
+          </p>
 
           <div className="mt-3 divide-y divide-gray-alpha-300 border border-gray-alpha-300">
             {l3Capabilities.map((cap) => {

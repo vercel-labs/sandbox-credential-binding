@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, BookOpen, Check, Globe, ShieldCheck, Terminal, Wrench } from "lucide-react";
+import { ArrowRight, BookOpen, Globe, ShieldCheck, Terminal, Wrench } from "lucide-react";
 import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { JsonView } from "@/components/json/json-view";
 import { Mono } from "./inline-code";
@@ -11,18 +11,21 @@ type StationArtifact =
   | { kind: "code"; title: string; code: string; tone: "neutral" | "green" }
   | { kind: "result"; title: string; output: string; metadata: Record<string, unknown> };
 
+type BoundaryKind = "security" | "integrity" | "reliability";
+
 interface TurnStation {
   id: string;
   step: string;
   label: string;
   direction: string;
-  owner: string;
+  layerTag: string;
   headline: string;
   summary: ReactNode;
   artifact: StationArtifact;
-  jobOwned: ReactNode;
-  ifOmitted: ReactNode;
-  securityImpact: ReactNode;
+  withoutThis: ReactNode;
+  boundaryKind: BoundaryKind;
+  boundaryLabel: string;
+  boundaryNote: ReactNode;
 }
 
 const stations: TurnStation[] = [
@@ -31,7 +34,7 @@ const stations: TurnStation[] = [
     step: "01",
     label: "Prompt Guidance",
     direction: "4 quoting rules",
-    owner: "Supplied before Step 1",
+    layerTag: "L2 · Payload integrity",
     headline: "Use four verbatim-boundary rules instead of wrapper payload fields",
     summary: (
       <>
@@ -84,21 +87,24 @@ const stations: TurnStation[] = [
         },
       ],
     },
-    jobOwned: "Prevents silent shell expansion and quoting corruption across every CLI.",
-    ifOmitted: (
+    withoutThis: (
       <>
-        Unframed shells silently expand <Mono>$VAR</Mono> and backticks with <Mono>exitCode 0</Mono>
-        .
+        Bash silently expands <Mono>$VAR</Mono> and executes backticks while returning{" "}
+        <Mono>exit 0</Mono>, corrupting comments, scripts, and commits the model does not know to
+        retry.
       </>
     ),
-    securityImpact: "None — quoting mistakes stay inside already-approved authority.",
+    boundaryKind: "integrity",
+    boundaryLabel: "Baseline · Not a security boundary",
+    boundaryNote:
+      "Included in baseline because preventing silent corruption needs zero host changes. Prompting is never relied on for security.",
   },
   {
     id: "tool",
     step: "02",
     label: "Tool Interface",
     direction: "command, timeout?",
-    owner: "Verbatim shell input",
+    layerTag: "L1 · Security invariant",
     headline: "Minimal shell schema delivered byte-for-byte verbatim",
     summary: (
       <>
@@ -118,20 +124,23 @@ const stations: TurnStation[] = [
         },
       },
     },
-    jobOwned: "Keeps the tool schema small and composable with any CLI or pipe.",
-    ifOmitted: (
+    withoutThis: (
       <>
-        Adding <Mono>scopes</Mono> or payload fields adds schema tokens and invites over-scoping.
+        Command-text parsers fail on <Mono>eval</Mono>, <Mono>python3</Mono>, or binaries; per-call{" "}
+        <Mono>scopes</Mono> let models over-scope writes; and payload fields bloat every turn.
       </>
     ),
-    securityImpact: "Auth parameters are absent by design; command text is never trusted.",
+    boundaryKind: "security",
+    boundaryLabel: "Security invariant · Mandatory",
+    boundaryNote:
+      "Command text is untrusted input. Authorization lives out-of-band, never in shell arguments or syntax checks.",
   },
   {
     id: "launcher",
     step: "03",
     label: "Host Launcher",
     direction: "Launcher defaults",
-    owner: "Optional zero-parameter runtime",
+    layerTag: "L3 · Operational reliability",
     headline: "Handle common Unix failure modes at the launcher boundary",
     summary: (
       <>
@@ -183,16 +192,23 @@ const stations: TurnStation[] = [
         },
       ],
     },
-    jobOwned: "Cuts down retries, blind truncation, and orphan background processes.",
-    ifOmitted: "More retries and higher token spend — no effect on security.",
-    securityImpact: "None — every launcher default is optional and decoupled from auth.",
+    withoutThis: (
+      <>
+        Agents burn turns on broken <Mono>| head</Mono> pipes, truncated root errors, and hung
+        grandchildren—pushing harnesses into ad-hoc wrapper flags and prompt workarounds.
+      </>
+    ),
+    boundaryKind: "reliability",
+    boundaryLabel: "Recommended · Modular by host",
+    boundaryNote:
+      "Production runtimes will want these defaults so they do not end up inventing wrapper flags or prompt workarounds; modular advertising lets minimal hosts opt out honestly without weakening Layer 1 security.",
   },
   {
     id: "edge",
     step: "04",
     label: "Network Edge",
     direction: "SCB egress proxy",
-    owner: "Out-of-band approval + proxy",
+    layerTag: "L1 · Security invariant",
     headline: "Credentials and policy stay outside the sandbox",
     summary: (
       <>
@@ -210,24 +226,31 @@ const stations: TurnStation[] = [
   GH_TOKEN=scb_ph_v1_7f3c9a2e1b8d4056...
 
 Proxy check:
-  POST /repos/acme/app/issues/42/comments -> allowed
+  POST /repos/acme/app/issues/42/comments  ✓
 
 Upstream wire:
   Authorization: Bearer ghp_live_...
 
-If revoked (even on open keep-alive sockets):
+If revoked (even on keep-alive sockets):
   403 scb_grant_revoked`,
     },
-    jobOwned: "Enforces credential secrecy, endpoint policy, and synchronous revocation.",
-    ifOmitted: "Not ASEC-conformant — sandbox code holds raw credentials.",
-    securityImpact: "Mandatory floor: holds even if the shell command is adversarial.",
+    withoutThis: (
+      <>
+        Real credentials sit in environment variables or <Mono>/proc/self/environ</Mono>, where any
+        guest command, dependency, or prompt injection can read or replay them.
+      </>
+    ),
+    boundaryKind: "security",
+    boundaryLabel: "Security invariant · Mandatory",
+    boundaryNote:
+      "Holds even if the shell command is adversarial or ignores every rule in Layers 2 and 3.",
   },
   {
     id: "result",
     step: "05",
     label: "Back to Model",
     direction: "Output + metadata",
-    owner: "Three-tier provenance",
+    layerTag: "L3 · Output provenance",
     headline: "Return diagnostics without deriving host state from guest text",
     summary: (
       <>
@@ -248,13 +271,16 @@ If revoked (even on open keep-alive sockets):
         outVar: null,
       },
     },
-    jobOwned: "Provides actionable next-step clues without spoofable control channels.",
-    ifOmitted: (
+    withoutThis: (
       <>
-        Spoofed output could mislead harnesses that scrape <Mono>stdout</Mono> text.
+        A guest command printing fake <Mono>[stages:]</Mono> or <Mono>[note: timeout ...]</Mono>{" "}
+        lines could spoof job status or disposition in harnesses that parse <Mono>stdout</Mono>.
       </>
     ),
-    securityImpact: "Guest output remains untrusted evidence; host never acts on text alone.",
+    boundaryKind: "security",
+    boundaryLabel: "Provenance invariant · Required with Layer 3",
+    boundaryNote:
+      "Guest output stays untrusted task evidence; trusted harness state comes only from internal execution metadata.",
   },
 ];
 
@@ -363,11 +389,11 @@ export const BashTurnAnatomy = () => {
         {/* Left: Plain-English explanation */}
         <div className="flex min-w-0 flex-col justify-between p-5">
           <div>
-            <div className="flex items-center gap-2 font-mono text-[11px] leading-4">
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] leading-4">
               <span className="bg-gray-alpha-200 px-1.5 py-0.5 font-semibold text-gray-1000">
                 {active.step}
               </span>
-              <span className="truncate text-gray-900">{active.owner}</span>
+              <span className="text-gray-900">{active.layerTag}</span>
             </div>
             <h3 className="mt-3 text-base leading-6 font-semibold tracking-[-0.015em] text-gray-1000">
               {active.headline}
@@ -377,24 +403,9 @@ export const BashTurnAnatomy = () => {
             </p>
           </div>
 
-          <div className="mt-5 grid grid-cols-1 gap-2 border-t border-gray-alpha-300 pt-3.5 text-xs leading-5">
-            <div className="flex items-start gap-2">
-              <span className="flex h-5 shrink-0 items-center">
-                <Check className="size-3.5 text-green-800" />
-              </span>
-              <span className="text-pretty text-gray-1000">
-                <strong className="font-medium">Job owned:</strong> {active.jobOwned}
-              </span>
-            </div>
-            <div className="flex items-start gap-2">
-              <span className="flex h-5 w-3.5 shrink-0 items-center justify-center text-gray-800">
-                ·
-              </span>
-              <span className="text-pretty text-gray-900">
-                <strong className="font-medium text-gray-1000">If omitted:</strong>{" "}
-                {active.ifOmitted}
-              </span>
-            </div>
+          <div className="mt-5 border-t border-gray-alpha-300 pt-3.5 text-xs leading-5 text-pretty text-gray-900">
+            <strong className="font-medium text-gray-1000">Without this:</strong>{" "}
+            {active.withoutThis}
           </div>
         </div>
 
@@ -468,19 +479,21 @@ export const BashTurnAnatomy = () => {
 
           <div
             className={`mt-4 flex items-start gap-2 border p-3 text-xs leading-5 ${
-              active.id === "edge"
+              active.boundaryKind === "security"
                 ? "border-green-400 bg-green-100 text-green-1000"
                 : "border-gray-alpha-300 bg-background-100 text-gray-900"
             }`}
           >
             <span className="flex h-5 shrink-0 items-center">
               <ShieldCheck
-                className={`size-3.5 ${active.id === "edge" ? "text-green-900" : "text-gray-900"}`}
+                className={`size-3.5 ${
+                  active.boundaryKind === "security" ? "text-green-900" : "text-gray-900"
+                }`}
               />
             </span>
             <div className="text-pretty">
-              <strong className="font-medium text-gray-1000">Security impact:</strong>{" "}
-              {active.securityImpact}
+              <strong className="font-medium text-gray-1000">{active.boundaryLabel}:</strong>{" "}
+              {active.boundaryNote}
             </div>
           </div>
         </div>

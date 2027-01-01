@@ -7,19 +7,19 @@ Coding agents work well when they can run ordinary `bash` commands and compose t
 
 <RawShellFailures />
 
-**Agent Shell Execution Contract (ASEC) 0.1** builds on [Sandbox Credential Binding (SCB)](/docs) to handle all six around a plain `bash({ command, timeout? })` tool rather than inside a command parser or wrapper schema. The diagram below traces how a single `bash` turn divides that work across five boundaries:
+**Agent Shell Execution Contract (ASEC) 0.1** builds on [Sandbox Credential Binding (SCB)](/docs) to handle all six around a plain `bash({ command, timeout? })` tool rather than inside a command parser or wrapper schema—separating **security invariants**, **payload integrity**, and **operational reliability**. The diagram below traces how a single `bash` turn divides that work across five stops:
 
 <BashTurnAnatomy />
 
-## Why separate the layers
+## Why separate the three layers
 
 Trying to solve those failures inside the `bash` tool interface—by parsing command strings for security or adding wrapper parameters (`scopes`, `args`, `env`, `files`, `outputFile`)—creates a different set of problems: shell indirection bypasses command-text checks, extra parameters bloat every turn's schema, and models still fall back to raw one-liners when quoting gets in the way.
 
-Moving authorization to the network boundary changes what a shell mistake can cost. When an external SCB egress proxy and an out-of-band approval flow enforce credentials and endpoint rules on the wire, a quoting bug or noisy log can cause a retry—or a bad write within already-approved scope—without leaking credentials or escalating privileges:
+Moving authorization to the network boundary changes what a shell mistake can cost. Once an external SCB egress proxy and an out-of-band approval flow enforce credentials and endpoint rules on the wire, a shell mistake cannot leak secrets or widen privileges—which lets ASEC separate three distinct kinds of guarantee:
 
-1. Keep real credentials, endpoint rules, and synchronous revocation in the external SCB egress proxy and out-of-band approval flow rather than in a command parser or per-call scope arguments (Layer 1).
-2. Supply four short quoting rules in the prompt—single-quoted heredocs (`<<'UNIQUE_EOF'`), single-quoted inline scripts, `--` before flag-like values, and `printf` instead of `echo`—instead of adding structured payload fields to the tool schema (Layer 2).
-3. Run stream merging, `pipefail`-free pipeline status notes (`[stages:]`), failure-aware head+tail truncation, out-of-repo `$OUT_N` spill handles, process-group teardown (`-PGID`), and seconds-unit timeout notices automatically at the launcher boundary without adding tool flags (Layer 3).
+1. **Security invariants (Layer 1):** Real credentials, endpoint rules, and synchronous revocation live in the external SCB egress proxy and out-of-band approval flow, and the host delivers `command` verbatim without parsing it for authorization. These invariants hold even if a guest command is adversarial or ignores every rule in Layers 2 and 3.
+2. **Payload integrity (Layer 2):** Four short quoting rules in the prompt—single-quoted heredocs (`<<'UNIQUE_EOF'`), single-quoted inline scripts, `--` before flag-like values, and `printf` instead of `echo`—prevent silent `exit 0` corruption without adding JSON payload fields. Prompting cannot enforce security, so Layer 1 never depends on it; Layer 2 is in the baseline because it needs zero host changes and stops the one raw-shell failure the model does not know to retry.
+3. **Operational reliability (Layer 3):** Stream merging, `pipefail`-free pipeline status notes (`[stages:]`), failure-aware head+tail truncation, out-of-repo `$OUT_N` spill handles, process-group teardown (`-PGID`), and seconds-unit timeout notices close the everyday Unix failure modes that choosing plain `bash` leaves open. Layer 3 is modular because hosts differ in OS, VFS, and transport primitives—not because production harnesses can skip it without ending up with ad-hoc wrapper flags and workarounds. Omitting any Layer 3 capability still leaves Layer 1 security intact.
 
 ## Comparing the three designs
 
@@ -39,7 +39,7 @@ The design choices in ASEC `0.1` were tested across **6,000 multi-model trials**
     output provenance and Layer 1 SCB boundaries.
   </Card>
   <Card title="Profiles & Adoption" href="/docs/asec/profiles-and-adoption">
-    Interactive profile explorer for choosing a deployment claim and optional Layer 3 defaults, plus
+    Interactive profile explorer for choosing a deployment claim and modular Layer 3 defaults, plus
     Bash launcher implementation notes.
   </Card>
   <Card title="Empirical Evidence" href="/docs/asec/evidence">

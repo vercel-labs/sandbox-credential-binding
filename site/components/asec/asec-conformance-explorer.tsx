@@ -90,7 +90,7 @@ const vectors: AsecVector[] = [
     specRef: "§3.2",
     verifies:
       "printf '%s\\n' '$args.literal' executes verbatim without token rewriting, alongside a structural declaration of zero command parsing for authorization.",
-    outcome: "Prints literal `$args.literal` unchanged; Layer 1 never parses command strings.",
+    outcome: "Prints literal $args.literal unchanged; Layer 1 never parses command strings.",
   },
   {
     id: "ASEC-T06",

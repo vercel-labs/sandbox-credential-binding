@@ -3,15 +3,15 @@ title: Shell Mechanics
 description: Concrete terminal behavior for quoting, pipelines, truncation, and timeouts, plus output provenance and Layer 1 boundaries.
 ---
 
-Four recurring shell behaviors account for most wasted agent turns. Comparing what comes back to the model under naive shell defaults versus ASEC shows what each launcher rule changes.
+Four recurring shell behaviors account for most silent payload corruption and wasted agent turns when running plain `bash`. Comparing what comes back to the model under naive shell defaults versus ASEC shows how Layer 2 (payload integrity) and Layer 3 (operational reliability) close those gaps without adding wrapper parameters.
 
 ## What the model sees
 
-Switch between the four cases below to compare naive shell output against ASEC's quoting guidance and launcher defaults:
+Switch between the four cases below to compare naive shell output against ASEC's quoting rules and launcher defaults:
 
 <ModelViewTerminal />
 
-## Quoting guidance vs. payload parameters
+## Payload integrity vs. wrapper parameters
 
 When an agent passes Markdown, JSON, commit messages, or inline scripts through `bash`, one alternative is to add structured payload fields (`args`, `env`, `files`) to the tool schema so the model avoids shell quoting.
 
@@ -52,9 +52,9 @@ For hosts advertising `asec.l3.timeout_clamp` (`ASEC-L3-15`, `ASEC-L3-16`), `tim
 
 If a command finishes before `Y`, the host MUST NOT claim background continuation.
 
-## How Layer 1 keeps security independent
+## Security invariants stay outside the shell
 
-The quoting rules and launcher defaults above affect reliability and token usage. Authorization and credential secrecy live outside the shell interpreter, in the trusted control plane and the [SCB `0.1`](/docs/spec-v0.1) egress proxy:
+The payload-integrity rules and operational-reliability defaults above keep plain `bash` from silently corrupting text or burning turns, while authorization and credential secrecy live outside the shell interpreter in the trusted control plane and the [SCB `0.1`](/docs/spec-v0.1) egress proxy:
 
 <AsecSystemBoundariesDiagram />
 

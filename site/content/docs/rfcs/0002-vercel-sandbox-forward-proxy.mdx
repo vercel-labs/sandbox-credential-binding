@@ -269,6 +269,8 @@ When `grantStore.getSessionState(sessionKey)` returns `null` (for example, a res
 export type ScbSessionTombstone = {
   readonly grantId: string;
   readonly placeholders: readonly string[];
+  readonly headers?: readonly { readonly name: string; readonly prefix?: string }[];
+  readonly queryParams?: readonly string[];
   readonly reason: "expired" | "revoked";
   readonly expiresAtMs?: number;
 };

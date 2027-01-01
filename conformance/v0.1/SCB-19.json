@@ -54,6 +54,24 @@
         "error_body": { "error": "scb_duplicate_slot" },
         "upstream_received": false
       }
+    },
+    {
+      "action": "revoke_grant",
+      "grant_id": "gr-query"
+    },
+    {
+      "action": "request",
+      "scheme": "https",
+      "sni": "api.example.test",
+      "host": "api.example.test",
+      "method": "GET",
+      "target": "/v1/search?key=scb_ph_v1_qqqqqqqqqqqqqqqqqqqqqq",
+      "expect": {
+        "client_status": 403,
+        "error_code": "scb_grant_revoked",
+        "error_body": { "error": "scb_grant_revoked" },
+        "upstream_received": false
+      }
     }
   ]
 }

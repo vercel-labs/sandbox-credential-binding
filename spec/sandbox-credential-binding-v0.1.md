@@ -979,7 +979,7 @@ slot set**, which consists of:
 - Standard API-key headers (`X-API-Key`, `API-Key`),
 - Every `header` name declared by any grant (active or tombstoned) in `S`,
 - If `scb.query` is supported: every `query` parameter name declared by any
-  grant in `S`,
+  grant (active or tombstoned) in `S`,
 - If `scb.path_template` is supported: any path segment matching a declared
   `path_template` on `(req_host, req_port)`,
 - If `scb.aws_sigv4` is supported: the `Credential=<akid>/...` access key ID

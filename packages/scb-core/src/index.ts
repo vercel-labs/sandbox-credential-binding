@@ -19,6 +19,7 @@ export type {
 export {
   DEFAULT_EVALUATOR_CAPABILITIES,
   canonicalizeRequestPath,
+  createScbGrantTombstone,
   evaluateEndpointRules,
   evaluateScbHttpRequest,
   matchPathGlob,

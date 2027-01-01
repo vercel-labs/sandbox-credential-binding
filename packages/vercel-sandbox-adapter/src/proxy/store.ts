@@ -3,6 +3,7 @@
 
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 import {
+  createScbGrantTombstone,
   validateScbGrant,
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
@@ -346,11 +347,7 @@ export function createInMemorySessionGrantStore(): InMemorySessionGrantStore {
       if (!target) {
         return false;
       }
-      rec.tombstones.push({
-        grantId: target.grant_id,
-        placeholders: collectPlaceholders(target),
-        reason: "revoked",
-      });
+      rec.tombstones.push(createScbGrantTombstone(target, "revoked"));
       rec.grants = rec.grants.filter((g) => g.grant_id !== grantId);
       return true;
     },

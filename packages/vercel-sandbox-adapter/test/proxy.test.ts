@@ -10,7 +10,7 @@ import net, { type AddressInfo, type Socket } from "node:net";
 import { Readable } from "node:stream";
 import { describe, it } from "node:test";
 
-import type { ScbGrant } from "@scb/core";
+import { evaluateScbHttpRequest, type ScbGrant } from "@scb/core";
 import {
   type AuthorizeMatchedRequestContext,
   type ScbProxyRequestSummary,
@@ -514,6 +514,80 @@ describe("createInMemorySessionGrantStore (§7.2 & §7.3 lifecycle invariants)",
     const reviveInject = store.upsertSessionGrant(injectKey, injectGrant);
     assert.equal(reviveInject.ok, false);
     assert.equal(reviveInject.error, "scb_grant_conflict");
+  });
+
+  it("keeps rejecting retired placeholders in custom header and query slots (§6.5 Step 2)", async () => {
+    const placeholder = "scb_ph_v1_wwwwwwwwwwwwwwwwwwwwww";
+    const grant: ScbGrant = {
+      spec_version: "0.1",
+      grant_id: "gr-slots",
+      mode: "placeholder",
+      expires_at: EXPIRES_AT,
+      profile: {
+        spec_version: "0.1",
+        id: "slots-profile",
+        credentials: [
+          {
+            id: "token",
+            placements: [
+              { kind: "header", name: "X-Custom-Token", prefix: "Token=" },
+              { kind: "query", param: "key" },
+            ],
+          },
+        ],
+        endpoints: [{ host: "api.example.test", port: 443 }],
+      },
+      bindings: {
+        token: { placeholder, secret: { kind: "inline", value: "secret_slots_1" } },
+      },
+    };
+    const requests: { rawPath: string; rawHeaders: [string, string][] }[] = [
+      { rawPath: "/v1/items", rawHeaders: [["x-custom-token", `Token=${placeholder}`]] },
+      { rawPath: `/v1/items?key=${placeholder}`, rawHeaders: [] },
+    ];
+    const encKey = randomBytes(32);
+
+    // Same grant id, new placeholder, and the old slots are no longer declared.
+    const moved: ScbGrant = {
+      ...grant,
+      profile: {
+        ...grant.profile,
+        credentials: [
+          { id: "token", placements: [{ kind: "header", name: "X-Moved-Token" }] },
+        ],
+      },
+      bindings: {
+        token: {
+          placeholder: "scb_ph_v1_mmmmmmmmmmmmmmmmmmmmmm",
+          secret: { kind: "inline", value: "secret_slots_2" },
+        },
+      },
+    };
+
+    for (const retire of ["revoke", "drop", "move"] as const) {
+      const store = createInMemorySessionGrantStore();
+      const key = { teamId: TEAM_ID, projectId: PROJECT_ID, sessionId: `sbx_${retire}` };
+      assert.equal(store.putSessionGrants(key, [grant]).ok, true);
+      if (retire === "revoke") {
+        assert.equal(store.revokeSessionGrant(key, "gr-slots"), true);
+      } else {
+        const next = retire === "move" ? [moved] : [];
+        assert.equal(store.putSessionGrants(key, next).ok, true);
+      }
+
+      const stored = await store.getSessionState(key);
+      assert.ok(stored);
+      const state = openSessionState(key, sealSessionState(key, stored, encKey), encKey);
+      for (const request of requests) {
+        const decision = evaluateScbHttpRequest(
+          { method: "GET", scheme: "https", host: "api.example.test", ...request },
+          state,
+          { nowMs: NOW_MS },
+        );
+        assert.equal(decision.action, "reject", `${retire}: ${request.rawPath}`);
+        assert.equal(decision.error, "scb_grant_revoked");
+      }
+    }
   });
 });
 

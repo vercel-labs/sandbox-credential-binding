@@ -8,6 +8,7 @@ import {
   DEFAULT_EVALUATOR_CAPABILITIES,
   canonicalizeRequestPath,
   compilePathGlobToRe2,
+  createScbGrantTombstone,
   evaluateScbHttpRequest,
   matchPathGlob,
   validateScbGrant,
@@ -162,14 +163,7 @@ describe("@scb/core evaluateScbHttpRequest — SCB v0.1 conformance (SCB-01..SCB
         if (step.action === "revoke_grant") {
           const target = activeGrants.find((g) => g.grant_id === step.grant_id);
           assert.ok(target, `grant ${step.grant_id} not found for revoke`);
-          const placeholders = Object.values(target.bindings)
-            .map((b) => b.placeholder)
-            .filter((p): p is string => typeof p === "string");
-          tombstones.push({
-            grantId: target.grant_id,
-            placeholders,
-            reason: "revoked",
-          });
+          tombstones.push(createScbGrantTombstone(target, "revoked"));
           activeGrants = activeGrants.filter(
             (g) => g.grant_id !== step.grant_id,
           );
@@ -1230,13 +1224,7 @@ describe("@scb/core §7.2 lifecycle conformance corpus (LFC-01..LFC-09)", () => 
         if (step.action === "revoke_grant") {
           const target = activeGrants.find((g) => g.grant_id === step.grant_id);
           assert.ok(target, `${testCase.id} step ${idx}: grant ${step.grant_id} not found`);
-          tombstones.push({
-            grantId: target.grant_id,
-            placeholders: Object.values(target.bindings)
-              .map((b) => b.placeholder)
-              .filter((p): p is string => typeof p === "string"),
-            reason: "revoked",
-          });
+          tombstones.push(createScbGrantTombstone(target, "revoked"));
           activeGrants = activeGrants.filter((g) => g.grant_id !== step.grant_id);
           continue;
         }

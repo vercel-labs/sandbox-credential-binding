@@ -228,6 +228,10 @@ export type ScbRawHeader = readonly [name: string, value: string];
 export type ScbSessionTombstone = {
   readonly grantId: string;
   readonly placeholders: readonly string[];
+  /** `header` placements the grant declared; still inspected (§6.5 Step 2). */
+  readonly headers?: readonly { readonly name: string; readonly prefix?: string }[];
+  /** `query` params the grant declared; still inspected (§6.5 Step 2). */
+  readonly queryParams?: readonly string[];
   readonly reason: "expired" | "revoked";
   readonly expiresAtMs?: number;
 };

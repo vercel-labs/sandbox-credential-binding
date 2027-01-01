@@ -756,6 +756,16 @@ export function evaluateScbHttpRequest(
   let needsPathCanonicalization = false;
   let hasBasicPlacementOnMatchingHost = false;
 
+  const declareHeader = (name: string, prefix: string) => {
+    allDeclaredHeaderNames.add(name);
+    let prefixes = headerPrefixesByName.get(name);
+    if (!prefixes) {
+      prefixes = new Set<string>();
+      headerPrefixesByName.set(name, prefixes);
+    }
+    prefixes.add(prefix);
+  };
+
   // Register tombstoned placeholders before active owners so revocation always
   // fails closed (403 scb_grant_revoked) even if an external store supplies
   // conflicting state.
@@ -767,6 +777,14 @@ export function evaluateScbHttpRequest(
         grantId: tombstone.grantId,
         reason: tombstone.reason,
       });
+    }
+    for (const header of tombstone.headers ?? []) {
+      declareHeader(header.name.toLowerCase(), header.prefix ?? "");
+    }
+    if (caps.has("scb.query")) {
+      for (const param of tombstone.queryParams ?? []) {
+        allDeclaredQueryParams.add(param);
+      }
     }
   }
 
@@ -794,13 +812,7 @@ export function evaluateScbHttpRequest(
       for (const p of cred.placements) {
         if (p.kind === "header") {
           const lower = p.name.toLowerCase();
-          allDeclaredHeaderNames.add(lower);
-          let prefixes = headerPrefixesByName.get(lower);
-          if (!prefixes) {
-            prefixes = new Set<string>();
-            headerPrefixesByName.set(lower, prefixes);
-          }
-          prefixes.add(p.prefix ?? "");
+          declareHeader(lower, p.prefix ?? "");
           if (matchesThisTarget) {
             activeMatchingHeaderNames.add(lower);
           }
@@ -1720,6 +1732,33 @@ function collectGrantPlaceholders(grant: ScbGrant): string[] {
   return out;
 }
 
+/**
+ * Builds the tombstone to store when `grant` expires or is revoked. Besides the
+ * placeholders it keeps the `header` and `query` slots the grant declared, so a
+ * replayed placeholder is still found there after the grant is gone (§6.5 Step 2).
+ */
+export function createScbGrantTombstone(
+  grant: ScbGrant,
+  reason: ScbSessionTombstone["reason"],
+): ScbSessionTombstone {
+  const placements = grant.profile.credentials.flatMap((c) => c.placements);
+  const headers = placements.flatMap((p) =>
+    p.kind === "header"
+      ? [{ name: p.name, ...(p.prefix ? { prefix: p.prefix } : {}) }]
+      : [],
+  );
+  const queryParams = placements.flatMap((p) =>
+    p.kind === "query" ? [p.param] : [],
+  );
+  return {
+    grantId: grant.grant_id,
+    placeholders: collectGrantPlaceholders(grant),
+    ...(headers.length > 0 ? { headers } : {}),
+    ...(queryParams.length > 0 ? { queryParams } : {}),
+    reason,
+  };
+}
+
 function findProfileEndpointOverlap(grant: ScbGrant): string | null {
   const eps = grant.profile.endpoints;
   for (let i = 0; i < eps.length; i += 1) {
@@ -2022,11 +2061,7 @@ export function validateScbOwnerReplace(
         }
       } else {
         if (prevPlaceholders.length > 0) {
-          newlyTombstoned.push({
-            grantId: prev.grant_id,
-            placeholders: prevPlaceholders,
-            reason: "revoked",
-          });
+          newlyTombstoned.push(createScbGrantTombstone(prev, "revoked"));
           retireGrantIds.add(prev.grant_id);
         } else {
           // Both inject (or mode transition without prior placeholders): retire
@@ -2049,11 +2084,7 @@ export function validateScbOwnerReplace(
   const nextIds = new Set(nextGrants.map((g) => g.grant_id));
   for (const oldGrant of existingGrants) {
     if (!nextIds.has(oldGrant.grant_id)) {
-      newlyTombstoned.push({
-        grantId: oldGrant.grant_id,
-        placeholders: collectGrantPlaceholders(oldGrant),
-        reason: "revoked",
-      });
+      newlyTombstoned.push(createScbGrantTombstone(oldGrant, "revoked"));
       retireGrantIds.add(oldGrant.grant_id);
     }
   }

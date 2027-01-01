@@ -5,6 +5,7 @@ import { describe, it } from "node:test";
 import {
   DEFAULT_EVALUATOR_CAPABILITIES,
   createForwardedScbBinder,
+  createScbGrantTombstone,
   validateScbGrant,
   validateScbGrantBatch,
   validateScbInPlaceRefresh,
@@ -296,9 +297,6 @@ describe("createForwardedScbBinder (RFC 0002 ScbSessionBinder)", () => {
         const existing = await this.getSessionState(key);
         const target = existing?.grants.find((g) => g.grant_id === grantId);
         if (!existing || !target) return false;
-        const placeholders = Object.values(target.bindings)
-          .map((b) => b.placeholder)
-          .filter((p): p is string => typeof p === "string");
         kv.set(
           formatSessionKey(key),
           sealSessionState(
@@ -307,7 +305,7 @@ describe("createForwardedScbBinder (RFC 0002 ScbSessionBinder)", () => {
               grants: existing.grants.filter((g) => g.grant_id !== grantId),
               tombstones: [
                 ...(existing.tombstones ?? []),
-                { grantId, placeholders, reason: "revoked" },
+                createScbGrantTombstone(target, "revoked"),
               ],
             },
             encKey,
